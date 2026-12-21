@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline UI checks. No ROS import, executor, published messages or visible windows."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import tkinter as tk
 import tkinter.font
 import unittest
 from unittest.mock import patch
+import zlib
 
 if os.environ.get('ROS_DOMAIN_ID') != '112' or 'CAR_WS' in os.environ:
     raise SystemExit('Set ROS_DOMAIN_ID=112 and unset CAR_WS before running offline tests.')
@@ -84,6 +86,17 @@ class ConsoleTest(unittest.TestCase):
                       trail=[[0., 0.], points[0], [0.8, 5.0]])
         self.status(**{**status, **kwargs})
 
+    def scout(self, **kwargs):
+        status = dict(scene='fire', state='scouting', phase='scout', strategy='timed', can_evac=True,
+                      fires=[[1., 2., 1.2]], budget=3600, scout_time=3241, coverage=96.7,
+                      actual_speed=.24, velocity=(.63, 0), pace=.35, retreat='出口通道畅通',
+                      path=[[-1., 0.], [0., 2.]], goal=[0., 2.], notice='到点观察')
+        self.status(**{**status, **kwargs})
+
+    @staticmethod
+    def encode(data):
+        return base64.b64encode(zlib.compress(data)).decode('ascii')
+
     def press(self, key):
         self.app.buttons[key].invoke()
         self.root.update_idletasks()
@@ -109,6 +122,9 @@ class ConsoleTest(unittest.TestCase):
                 self.assertEqual(len(self.map.find_withtag('checkpoint')), len(self.app.s['patrol_points']))
                 self.assertGreater(self.map.winfo_height(), 100)
                 for key, btn in self.app.buttons.items():
+                    if key == 'evac':
+                        self.assertFalse(btn.winfo_manager())
+                        continue
                     if key in ('arm', 'specify') and not expanded:
                         continue
                     if key in ('plus', 'minus', 'fit') and not self.app.zoom_box.winfo_manager():
@@ -192,7 +208,8 @@ class ConsoleTest(unittest.TestCase):
         self.assertIsNone(self.app.layout_job)
 
     def test_fire(self):
-        defaults = dict(count=1, radius=1.2, minimum=10, maximum=30, auto=True, spread=False, alarm=True)
+        defaults = dict(count=1, radius=1.2, minimum=10, maximum=30, auto=True, spread=False, alarm=True,
+                        strategy='scout', budget=120)
         for key, value in [('count', '4'), ('radius', 'nan'), ('radius', '2.51'), ('radius', '.59'),
                            ('minimum', '31'), ('maximum', '0'), ('maximum', '10.3')]:
             field = self.app.fields[key]
@@ -232,6 +249,129 @@ class ConsoleTest(unittest.TestCase):
         self.status(scene='fire', locked=True, fires=[[0, 1, 1.2]])
         self.press('unlock')
         self.assertEqual([d['action'] for d in self.out[-4:]], ['emergency', 'mute', 'clear_fire', 'unlock'])
+
+    def test_strategy_and_manual_response(self):
+        self.press('settings')
+        fields = self.app.fields
+        fields['auto'].set(False)
+        for strategy, seconds in [('scout', 120), ('direct', 1), ('timed', 3600)]:
+            self.status()
+            self.app.strategy_buttons[strategy].invoke()
+            fields['budget'].set(str(seconds))
+            self.press('arm')
+            cfg = self.out[-1]['config']
+            self.assertEqual((cfg['strategy'], cfg['budget'], cfg['auto']), (strategy, seconds, False))
+            self.assertEqual((cfg['minimum'], cfg['maximum']), (10, 30))
+        self.status()
+        for invalid in ('0', '-1', '1.2', '3601', '', 'nan'):
+            fields['budget'].set(invalid)
+            self.press('ignite')
+        self.assertEqual(len(self.out), 3)
+        self.scout(state='fire', phase='', can_evac=False)
+        self.assertEqual(len(self.out), 3)
+        self.press('start')
+        self.assertEqual(self.out[-1], dict(action='start'))
+
+    def test_scout_commands_and_locks(self):
+        self.scout()
+        self.assertIn('到点观察', self.app.labels['notice']['text'])
+        for action in ('imu', 'patrol', 'start', 'select', 'ignite', 'source'):
+            self.assertFalse(self.app.allowed(action))
+        self.press('pause')
+        self.scout(state='paused')
+        self.press('evac')
+        self.press('pause')  # no resume on the unacknowledged switch
+        self.assertEqual(self.out, [dict(action='pause'), dict(action='evac')])
+        self.scout(state='paused', phase='escape')
+        self.assertIn('撤离', self.app.labels['notice']['text'])
+        self.press('evac')
+        self.press('pause')
+        self.assertEqual(self.out[-1], dict(action='resume'))
+        for phase in ('scout', 'escape', ''):
+            self.status(state='planning', phase=phase)
+            self.assertEqual(self.app.allowed('pause'), bool(phase))
+        for state in ('planning', 'scouting'):
+            self.scout(state=state, source='proxy')
+            self.press('evac')
+            self.assertEqual(self.out.pop(), dict(action='evac'))
+        self.out.clear()
+        for blocked in (dict(can_evac=False), dict(source='board'), dict(source='proxy', proxy=False),
+                        dict(source='proxy', map='mismatch'), dict(source='proxy', board=False),
+                        dict(locked=True), dict(sim=False), dict(driving=True), dict(calibrating=True),
+                        dict(state='switching'), dict(state='escaping', phase='escape'), dict(state='stopped')):
+            self.scout(**blocked)
+            self.press('evac')
+            self.assertFalse(self.app.allowed('evac'), blocked)
+        self.assertFalse(self.out)
+        self.press('start')
+        self.assertEqual(self.out, [dict(action='start')])
+        self.scout()
+        self.press('evac')
+        self.press('emergency')
+        self.press('evac')
+        self.app.online = False
+        self.press('stop')
+        self.assertEqual([d['action'] for d in self.out], ['start', 'evac', 'emergency', 'stop'])
+
+    def test_layer_transform_and_clear(self):
+        atlas = self.map.atlas
+        self.assertEqual(atlas.walkable.shape, (624, 587))
+        l, t, r, b = atlas.crop
+        grid = ui['np'].zeros_like(atlas.walkable, dtype='uint8')
+        grid[t+10, l+10:l+18] = [0, 1, 2, 3, 4, 5, 6, 128+2]
+        encoded = self.encode(grid.tobytes())
+        self.scout(layer=encoded)
+        frame = self.map.survey
+        base = atlas.layers['warehouse'][0]
+        row = b-t-11
+        self.assertEqual(frame.size, (r-l, b-t))
+        self.assertEqual(frame.getpixel((10, row)), base.getpixel((10, row)))
+        self.assertEqual(frame.getpixel((11, 10)), base.getpixel((11, 10)))
+        self.assertEqual(len({frame.getpixel((x, row)) for x in range(10, 18)}), 8)
+        self.assertEqual(frame.getpixel((17, row)), ui['ImageColor'].getrgb(ui['VISIBLE']))
+        self.map.magnify(1.25)
+        self.scout(layer=encoded)
+        self.assertIs(self.map.survey, frame)
+        self.assertEqual(self.map.coords('remaining')[:2], list(self.map.screen(0, 0)))
+        for bad in ('', '???', self.encode(b'short'), self.encode(bytes(grid.size+1)), encoded[:-4]):
+            self.scout(layer=encoded)
+            self.scout(layer=bad)
+            self.assertIsNone(self.map.survey)
+        self.status(scene='race', layer=encoded)
+        self.assertIsNone(self.map.survey)
+        self.assertFalse(self.app.labels['telemetry'].winfo_manager())
+
+    def test_scout_small_window(self):
+        self.scout(layer=self.encode(bytes([2])*624*587), state='paused', notice='到点观察，正在确认当前区域。'*5,
+                   retreat='已核验 · 预计 128 秒', coverage=100.)
+        for w, h in [(410, 470), (430, 524), (583, 954)]:
+            self.resize(w, h)
+            for expanded in (False, True):
+                if self.app.expanded != expanded:
+                    self.press('settings')
+                self.layout(self.panel)
+                self.app.adapt_stage()
+                self.layout(self.panel)
+                self.assertGreater(self.map.winfo_height(), 100)
+                self.assertTrue(self.app.survey_legend.winfo_manager())
+                self.assertGreaterEqual(self.app.survey_legend.winfo_height(), self.app.survey_legend.winfo_reqheight())
+                for key in ('progress', 'notice', 'hint', 'telemetry'):
+                    label = self.app.labels[key]
+                    length = tkinter.font.Font(root=self.root, font=label['font']).measure(label['text'])
+                    self.assertGreaterEqual(label.winfo_width(), length, (w, key, label['text']))
+                for text in ('100.0%', '3241/3600s'):
+                    self.assertIn(text, self.app.labels['progress']['text'])
+                for text in ('0.24', '0.35', '预计 128 秒'):
+                    self.assertIn(text, self.app.labels['telemetry']['text'])
+                controls = [self.app.buttons[k] for k in ('evac', 'stop', 'pause', 'result', 'emergency')]
+                if expanded:
+                    controls.extend(self.app.strategy_buttons.values())
+                for button in controls:
+                    self.assertGreater(button.winfo_height(), 12, button['text'])
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
+                    self.assertLessEqual(button.winfo_rooty()+button.winfo_height(), h)
+        self.scout(actual_speed=None)
+        self.assertIn('指令 0.63', self.app.labels['telemetry']['text'])
 
     def test_fire_scene_patrol_and_recovery(self):
         self.app.fields['minimum'].set('17')
@@ -400,6 +540,20 @@ class ConsoleTest(unittest.TestCase):
             self.assertIsNot(first, self.app.result_window)
             self.app.retry()
             self.assertEqual(self.out, [dict(action='dismiss'), dict(action='retry')])
+            self.resize(410, 470)
+            report = dict(data, strategy='timed', coverage=72.4, covered_area=100, unknown_area=38,
+                          danger_area=4, warning_area=7, stale_area=2, scout_time=14, escape_time=6,
+                          scout_reason='已到侦察时限', peak_speed=.53, total_fires=3, missed_fires=1,
+                          fires=[[2, 3, 1.2], [1, 4, 1.2]], actual_danger=True)
+            self.status(result=report, state='safe')
+            win = self.app.result_window
+            self.assertLessEqual(win.winfo_reqheight(), 430)
+            self.assertLessEqual(win.winfo_reqwidth(), 400)
+            labels = [w for w in win.winfo_children() if isinstance(w, tk.Label)]
+            labels += [w for frame in win.winfo_children() for w in frame.winfo_children() if isinstance(w, tk.Label)]
+            text = '\n'.join(label['text'] for label in labels)
+            for expected in ('限时侦察', '已到侦察时限', '72.4%', '漏报  1 处', '实际进入危险区  是', '0.53 m/s'):
+                self.assertIn(expected, text)
 
 
 if __name__ == '__main__':

@@ -28,7 +28,7 @@ def replay(probe, baseline):
     wait(lambda s: s['state'] == 'waiting')
     probe.send('start')
     wait(lambda s: s['state'] == 'running' and s['pose'][1] > -9.12)
-    probe.send('ignite', points=[[3.73, -3.17]], config={'auto':True, 'alarm':False, 'radius':1.2})
+    probe.send('ignite', points=[[3.73, -3.17]], config={'auto':True, 'alarm':False, 'radius':1.2, 'strategy':'direct'})
     wait(lambda s: s['state']=='escaping', 24)
     s = probe.info
     print('HEAD', s['pose'], s['path'][:3], flush=True)
@@ -65,7 +65,7 @@ def replay(probe, baseline):
         wait(lambda x: x['velocity']==[0.,0.])
 
 
-def main():
+def main(run=replay, spawn=(3.80547, -9.20, 1.5707963)):
     # Never connect a replay to the desktop's domain 103 or its transport partition.
     if os.environ.get('ROS_DOMAIN_ID') not in ('116','117') or not os.environ.get('GZ_PARTITION','').startswith('east_test_'):
         raise SystemExit('Run only with isolated ROS_DOMAIN_ID=116/117 and GZ_PARTITION=east_test_<unique>')
@@ -78,14 +78,14 @@ def main():
         os.environ.pop('ATK_FIRE_CONFIG',None)
         world = Path(__file__).resolve().parents[1]/'worlds/warehouse.sdf'
         args=['ros2','launch','car_sim','sim.launch.py','use_serial:=false','external_console:=true',
-              'scene:=warehouse','spawn_x:=3.80547','spawn_y:=-9.20','spawn_yaw:=1.5707963',
+              'scene:=warehouse',f'spawn_x:={spawn[0]}',f'spawn_y:={spawn[1]}',f'spawn_yaw:={spawn[2]}',
               f'gz_args:=-s -r -v 1 {world}']
         rclpy.init(args=[])
         probe=Probe()
         with open(Path(temp)/'sim.log','w+') as out:
             server=subprocess.Popen(args, start_new_session=True,stdout=out,stderr=subprocess.STDOUT)
             try:
-                replay(probe,'--baseline' in sys.argv)
+                run(probe,'--baseline' in sys.argv)
             except BaseException:
                 out.seek(0); print(out.read()[-2300:]);raise
             finally:

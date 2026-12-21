@@ -62,6 +62,7 @@ class ImuSerial(Node):
         # all use the same paced queue. No other node opens /tmp/ttyV0.
         self.rx = self.create_publisher(String, '/drill/rx', 50)
         self.outbox = queue.Queue(maxsize=100)
+        self.map_rows = queue.Queue(maxsize=5)  # periodic row repair; never delay controls
         self.create_subscription(String, '/drill/tx', self.enqueue, 50)
         self.create_subscription(Point, '/board_tap', self.on_board_tap, 10)
         self.running = True
@@ -75,10 +76,12 @@ class ImuSerial(Node):
         if not line.startswith('#') or not line.isascii() or not line.isprintable() or len(line) >= 198:
             self.get_logger().warn('Rejected invalid serial frame')
             return
+        target = self.map_rows if line.startswith('#COV ') else self.outbox
         try:
-            self.outbox.put_nowait((time.monotonic(), line))
+            target.put_nowait((time.monotonic(), line))
         except queue.Full:
-            self.get_logger().warn('板端发送队列已满')
+            if target is self.outbox:
+                self.get_logger().warn('板端发送队列已满')
 
     def on_board_tap(self, msg):
         if 0 <= msg.x < 320 and 0 <= msg.y < 480:
@@ -94,8 +97,9 @@ class ImuSerial(Node):
                     last_write = 0
                     while self.running and rclpy.ok():
                         now = time.monotonic()
-                        if now-last_write >= 0.065 and not self.outbox.empty():
-                            stamp, line = self.outbox.get_nowait()
+                        pending = self.map_rows if self.outbox.empty() else self.outbox
+                        if now-last_write >= 0.065 and not pending.empty():
+                            stamp, line = pending.get_nowait()
                             if now-stamp < 1.8:
                                 ser.write((line+'\n').encode('ascii'))
                                 last_write = now

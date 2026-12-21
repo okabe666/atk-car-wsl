@@ -24,11 +24,13 @@ from fire_marker import FireMarkers
 from route_grid import RouteGrid
 from patrol import Patrol
 from observation import Observer, Trace
+from response import BoardCoverage, Response
+from scout import NO_VIEWPOINT, Scout
 
 now = time.monotonic
 SCENES = ('warehouse', 'fire', 'oval', 'race')
 TRACKS = ('oval', 'race')
-ACTIVE = ('running', 'escaping', 'patrol')
+ACTIVE = ('running', 'escaping', 'patrol', 'scouting')
 
 
 def set_pose(world, pos):
@@ -61,6 +63,14 @@ class Controller(Node):
         self.version = hashlib.sha256(pgm.read_bytes()).hexdigest()[:16]
         self.patrol = None if self.track else Patrol(self.grid)
         self.observer = Observer(self.patrol)
+        self.response = None
+        self.scout_board = False
+        self.coverage = BoardCoverage(self.grid)
+        self.pose_clock = None
+        self.sim_stamp = 0.
+        self.real_time_factor = 1.
+        self.actual_speed = self.peak_speed = 0.
+        self.arrival = None
         self.patrolling = False
         self.visit = self.laps = 0
         self.visited = []
@@ -105,6 +115,7 @@ class Controller(Node):
         self.status = self.create_publisher(String, '/drill/status', 5)
         self.pub_mode = self.create_publisher(String, '/control_mode', 10)
         self.pub_view = self.create_publisher(String, '/view_mode', 10)
+        self.pub_pace = self.create_publisher(Float32, '/drill/pace', 5)
         self.pub_speed = self.create_publisher(Float32, '/speed_scale', 10)
         self.pub_path = self.create_publisher(Route, '/warehouse_path', 10)
         self.pub_alarm = self.create_publisher(Bool, '/fire_detected', 10)
@@ -140,7 +151,13 @@ class Controller(Node):
     def transition(self, state, notice):
         self.state = state
         self.say(notice)
-        self.send('#STATE ' + ('waiting' if state == 'switching' else state))
+        Controller.send_state(self)
+
+    def send_state(self):
+        state = 'waiting' if self.state == 'switching' else self.state
+        if state == 'scouting' and not self.scout_board:
+            state = 'fire'
+        self.send('#STATE ' + state)
 
     def control(self, mode):
         self.mode = mode
@@ -170,14 +187,31 @@ class Controller(Node):
     def position(self, msg):
         p, q = msg.pose.position, msg.pose.orientation
         yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+        if self.observer.world and not self.result:
+            self.observer.audit_position((p.x, p.y))
         if self.started and not self.result and self.pose:
             self.travelled += math.hypot(p.x-self.pose[0], p.y-self.pose[1])
             if any(math.hypot(p.x-x, p.y-y) < r for x, y, r in self.fires):
                 self.danger = True
         if self.state != 'switching' and not (self.job and self.job['kind'] in ('reset', 'restart')):
             self.trace.append((p.x, p.y))
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.sim_stamp = stamp
+        t = now()
+        if self.pose_clock:
+            sim_dt = stamp-self.pose_clock[0]
+            dt = t-self.pose_clock[1]
+            if dt >= .35:
+                if 0 < sim_dt < 2 and dt < 1.5:
+                    self.real_time_factor = .75*self.real_time_factor + .25*min(1., sim_dt/dt)
+                    self.actual_speed = math.dist((p.x,p.y),self.pose_clock[2])/sim_dt
+                    if self.response and self.state in ('scouting','escaping'):
+                        self.peak_speed = max(self.actual_speed, self.peak_speed)
+                self.pose_clock = None
+        if self.pose_clock is None:
+            self.pose_clock = stamp, t, (p.x,p.y)
         self.pose = (p.x, p.y, yaw)
-        self.last_pose = now()
+        self.last_pose = t
 
     def contacts(self, msg):
         self.contact_time = now()
@@ -287,7 +321,8 @@ class Controller(Node):
         self.send_goal()
         if self.route and self.state in ACTIVE + ('paused',):
             self.send(self.path_frame())
-        self.send('#STATE ' + self.state)
+        self.send_state()
+        self.coverage.reset()
 
     def receive(self, msg):
         parts = msg.data.split()
@@ -302,6 +337,10 @@ class Controller(Node):
             self.board_map = value
             return
         if tag == '@READY' and parts[1] == 'DRILL2':
+            supports = 'SCOUT' in parts[2:]
+            if supports != self.scout_board:
+                self.scout_board = supports
+                self.coverage.reset()
             self.last_ready = self.last_link = now()
             return
         try:
@@ -325,8 +364,10 @@ class Controller(Node):
                 if op not in ('stop','emergency','mute') and (self.source == 'pc' or self.locked):
                     self.say('当前为 PC 调试或紧停锁定，未接管实板动作')
                     return
-                if op not in ('goal','home','scene','speed','view','stop','emergency','mute','start','imu','pause','resume','patrol','clear_trace'):
+                if op not in ('goal','home','scene','speed','view','stop','emergency','mute','start','imu','pause','resume','patrol','clear_trace','evac'):
                     return
+                if op == 'evac' and not (self.proxy and self.scout_board):
+                    raise ValueError('请检查实板侦察协议和地图')
                 data = {'action':op}
                 if op == 'goal':
                     self.check_map()
@@ -369,7 +410,7 @@ class Controller(Node):
             if op in ('source','unlock','dismiss','retry','ignite','arm','select','cancel','debug_start'):
                 self.execute(data)
                 return
-            if op not in ('start','pause','resume','home','scene','speed','view','mute','imu','patrol'):
+            if op not in ('start','pause','resume','home','scene','speed','view','mute','imu','patrol','evac'):
                 raise ValueError('未知操作')
             if self.source == 'board' and op not in ('mute','view','imu'):
                 raise ValueError('请使用实板操作，或选择实板代操作')
@@ -396,6 +437,8 @@ class Controller(Node):
                 payload = 'scene '+value
             elif op == 'mute' and isinstance(value, bool):
                 payload = f'mute {int(value)}'
+            elif op == 'evac' and self.scout_board:
+                payload = 'evac'
             elif op in ('start','pause','resume','home','patrol','imu'):
                 payload = 'resume' if op == 'start' and self.fires else op
             else:
@@ -414,6 +457,7 @@ class Controller(Node):
             self.say(str(exc))
 
     def clear_route(self):
+        self.arrival = None
         self.zero_token = None
         self.zero_deadline = 0.0
         self.control('stop')
@@ -468,15 +512,23 @@ class Controller(Node):
         pos = self.pose[:2]
         drift = math.dist(pos, route[0])
         updated = [pos, *route[1:]]
-        if drift < .35 and self.grid.path_clear(updated, self.fires):
+        r = getattr(self, 'response', None)
+        scouting = r and r.phase == 'scout'
+        clearance = r.forecast(self.fires) if scouting else self.fires
+        if drift < .35 and self.grid.path_clear(updated, clearance):
             if drift > .035:
                 self.get_logger().info(f'起点更新 {drift:.3f} m，首段已通过净空检查')
             self.drive(updated)
         elif self.retries < 2:
             self.retries += 1
             self.replans += 1
-            self.navigate(self.goal)
+            if scouting:
+                self.plan_incident()
+            else:
+                self.navigate(self.goal)
             self.say(f'起点变化，重新检查安全通道 {self.retries}/2')
+        elif scouting:
+            self.switch_to_exit('无法安全接入侦察路线')
         else:
             self.stop('起点附近无法安全接入，已停车')
             self.transition('blocked', self.notice)
@@ -503,7 +555,10 @@ class Controller(Node):
         self.remaining = self.best_remaining = sum(math.dist(a,b) for a,b in zip(route,route[1:]))
         self.turn_progress = 0.0
         self.progress_point = self.pose
-        if self.fires:
+        if self.fires and self.response.phase == 'scout':
+            self.transition('scouting', '应急侦察 · 前往下一观测点')
+        elif self.fires:
+            self.response.retreat = '沿已核验路线撤离'
             self.transition('escaping', '正在避险 · 前往安全室')
         elif self.patrolling:
             self.patrol_frame()
@@ -520,6 +575,21 @@ class Controller(Node):
         if self.state == 'patrol':
             self.station_arrived()
             return
+        if self.state == 'scouting':
+            self.clear_route()
+            self.retries = 0
+            self.dwell_until = now() + .75
+            self.say('侦察到点 · 停稳确认视野')
+            return
+        if self.fires:
+            if self.state != 'escaping' or self.goal != EXIT or math.dist(self.pose[:2],EXIT) > .15:
+                return
+            self.arrival = (now(), self.pose[:2])
+            return
+        self.complete_arrival()
+
+    def complete_arrival(self):
+        self.arrival = None
         self.send('#DONE')
         self.route = []
         self.goal = None
@@ -590,6 +660,19 @@ class Controller(Node):
             self.pub_speed.publish(Float32(data=self.speed))
             self.say(f'速度 {self.speed:.1f}×')
             return
+        if self.response and not self.result and op in ('pause', 'evac'):
+            if self.job and (self.job.get('clear') or self.job['kind'] not in ('scout','route','grow')):
+                raise ValueError('正在清场')
+            if op == 'pause':
+                if self.state not in ('scouting', 'escaping', 'planning'):
+                    raise ValueError('当前任务不能暂停')
+                self.cancel_search()
+                self.dwell_until = None
+                self.clear_route()
+                self.transition('paused', '已暂停，火势及限时继续，恢复时重新规划')
+            elif self.response.phase == 'scout' and self.state != 'stopped':
+                self.switch_to_exit('人工要求立即撤离')
+            return
         if self.job:
             if op == 'imu' and self.job['kind'] in ('preview','route') and not self.fires:
                 self.job = None
@@ -638,10 +721,11 @@ class Controller(Node):
                     raise ValueError('已到赛车终点，先点复位再出发')
                 self.control('auto')
                 self.transition('running','跑道自动驾驶')
-            elif self.fires and self.state != 'safe':
-                self.result = None
+            elif self.fires and not self.result:
                 self.retries = 0
-                self.navigate(EXIT)
+                if self.state == 'stopped':
+                    self.response.evacuate('停车后手动重新疏散', now())
+                self.plan_incident()
             elif self.patrolling and not self.fires:
                 self.start_patrol()
             elif self.goal:
@@ -734,18 +818,21 @@ class Controller(Node):
         if not self.observer.sample(self.pose[:2], self.last_pose):
             return
         first = not self.fires
-        moving = self.state == 'escaping'
-        paused = self.state == 'paused'
-        stopped = self.state == 'stopped' or paused
-        if self.job:
-            self.job['halt'] = True
-            self.job = None  # pending grid searches cannot publish a route themselves
-        self.dwell_until = self.pending = None
+        previous = self.state
+        moving = previous in ACTIVE + ('planning',)
+        self.cancel_search()
+        self.dwell_until = None
+        # A second detection must not swallow a pending physical pause or evacuation ACK.
+        if not self.pending or self.pending[2]['action'] not in ('pause', 'evac'):
+            self.pending = None
         self.clear_route()
         self.fires = self.observer.detected
         self.scene = 'fire'
         if first:
             self.started = t
+            self.response = Response(Scout(self.patrol), self.cfg, t)
+            self.coverage.reset()
+            self.peak_speed = 0.
             self.travelled = 0.0
             self.retries = self.replans = self.hits = 0
             self.danger = self.muted = False
@@ -755,16 +842,136 @@ class Controller(Node):
             self.view = 'overview'
             self.pub_view.publish(String(data='overview'))
             if self.cfg['spread']:
-                self.grow_at = t+5
+                # Growth follows the simulated vehicle, not rendering or host load.
+                self.grow_at = self.sim_stamp+5
         else:
             self.replans += 1
         self.send(self.fire_frame())
         self.heartbeat()
         self.get_logger().info(f'车载发现 {self.fires} at {self.pose[:2]}，延迟 {t-self.ignition_time:.2f}s')
-        if (first and self.cfg['auto'] and not stopped) or moving:
-            self.navigate(EXIT)
+        if previous in ('paused', 'stopped'):
+            self.transition(previous, '火情已更新，保持停车')
+        elif (first and self.cfg['auto']) or (not first and moving):
+            self.plan_incident()
         else:
-            self.transition('paused' if paused and not first else 'fire','已发现火情，请启动逃生')
+            self.transition('fire', '已确认火情，等待手动启动应急任务')
+
+    def cancel_search(self):
+        if self.job and self.job['kind'] in ('scout', 'route', 'preview'):
+            self.job['future'].cancel()
+            self.job = None  # A running search cannot dispatch a route itself.
+
+    def switch_to_exit(self, reason):
+        self.response.evacuate(reason, now())
+        self.dwell_until = None
+        self.retries = 0
+        self.cancel_search()
+        if self.state in ('paused', 'stopped'):
+            self.say(reason + '，保持停车，确认后撤离')
+        elif self.job:
+            self.transition('planning', reason + '，等待火势更新')
+        else:
+            self.navigate(EXIT)
+            self.say(reason + '，正在核验出口')
+
+    def plan_incident(self):
+        r = self.response
+        if r.time_up(now()):
+            r.evacuate('侦察限时已到', now())
+        if r.phase == 'escape':
+            self.navigate(EXIT)
+            return
+        self.clear_route()
+        self.transition('planning', '核验撤离通道并选择补盲位置')
+        r.retreat = '正在核验退路'
+        self.schedule('scout', r.scout.choose, self.pose[:2], tuple(self.fires),
+                      r.scout.snapshot(), r.forecast(self.fires))
+
+    def accept_scout(self, choice):
+        if self.locked or not self.live or self.state != 'planning':
+            self.stop('侦察条件已改变，保持停车')
+            return
+        r = self.response
+        route, retreat, reason = choice
+        if not route or not retreat:
+            # A forecast-triggered retreat leaves unchecked (not necessarily
+            # inaccessible) cells. Never paint those as confirmed blind spots.
+            if not retreat or reason == NO_VIEWPOINT:
+                r.scout.finish()
+            self.switch_to_exit(reason or '没有安全侦察点')
+            return
+        if not self.grid.path_clear(retreat, r.forecast(self.fires)):
+            self.switch_to_exit('预测退路受阻')
+            return
+        risk = r.check_detour(route, retreat, self.fires, self.real_time_factor, self.grow_at, self.sim_stamp)
+        if risk:
+            self.switch_to_exit(risk)
+            return
+        self.goal = route[-1]
+        self.handoff(route)
+
+    def incident_tick(self, t):
+        r = self.response
+        if not r or self.result or self.locked:
+            return
+        if self.job and (self.job.get('clear') or self.job['kind'] in ('clear', 'retry')):
+            return
+        if not self.live:
+            if self.state == 'planning':
+                self.stop('定位失效，任务已停止')
+            return
+        if self.arrival:
+            since, pos = self.arrival
+            if self.last_pose > since+.25 and math.dist(self.pose[:2], EXIT) <= .15:
+                if math.dist(self.pose[:2], pos) < .012 and abs(self.velocity[0]) < .01:
+                    self.complete_arrival()
+                else:
+                    self.arrival = t, self.pose[:2]
+            elif t-since > 2:
+                self.navigate(EXIT)
+            return
+        if r.time_up(t):
+            if self.state == 'fire':
+                r.evacuate('侦察时限已到，等待手动撤离', t)
+            else:
+                self.switch_to_exit('侦察时限已到')
+            return
+        if r.phase != 'scout' or self.state not in ('scouting', 'planning'):
+            if self.last_pose > r.last_sample:
+                r.scout.view_only(self.pose[:2])
+                r.last_sample = self.last_pose
+            return
+        if self.last_pose > r.last_sample:
+            r.scout.sample(self.pose[:2], self.last_pose)
+            r.last_sample = self.last_pose
+        if self.dwell_until and t >= self.dwell_until and not self.job:
+            self.dwell_until = None
+            reason = r.observe_stop(self.fires)
+            if reason:
+                self.switch_to_exit(reason)
+            else:
+                self.plan_incident()
+
+    def incident_status(self, data, t):
+        r = self.response
+        capable = self.proxy and self.scout_board
+        phase = r.phase if r else ''
+        pace = 0.
+        if r and self.mode == 'auto' and self.state in ('scouting', 'escaping'):
+            confirming = any(i not in self.observer.known for i in self.observer.since)
+            pace = r.pace(self.pose[:2], self.fires, confirming)
+        self.pub_pace.publish(Float32(data=pace))
+        data.update(phase=phase, strategy=self.cfg['strategy'], budget=self.cfg['budget'],
+                    pace=pace, actual_speed=round(self.actual_speed, 3), layer='',
+                    can_evac=phase == 'scout' and not self.locked and not self.result and
+                    (self.source == 'pc' or (self.source == 'proxy' and capable)))
+        if r:
+            r.display(t, self.fires, self.coverage if capable else None)
+            data.update(r.stats, layer=r.layer, retreat=r.retreat, scout_reason=r.reason,
+                        scout_time=r.progress(self.started+self.elapsed))
+        if capable:
+            for frame in self.coverage.frames(t, phase, data.get('coverage', 0)):
+                self.send(frame)
 
     def clear_drill(self, retry=False):
         self.dwell_until = self.pending = None
@@ -787,7 +994,16 @@ class Controller(Node):
     def report(self, success, reason):
         self.grow_at = None
         self.elapsed = now() - self.started
-        self.result = dict(success=success, reason=reason, time=round(self.elapsed,1),
+        r = self.response
+        scout_time = r.progress(self.started+self.elapsed)
+        r.retreat = '已抵达安全室' if success else '撤离未完成'
+        r.last_display = -100.
+        self.result = dict(**self.observer.assessment(), **r.scout.summary(self.fires),
+                           strategy=r.strategy, budget=self.cfg['budget'], scout_time=scout_time,
+                           escape_time=max(0.,round(self.elapsed-scout_time,1)),
+                           peak_speed=round(self.peak_speed,3), scout_stops=r.stops,
+                           scout_reason=r.reason or reason,
+                           success=success, reason=reason, time=round(self.elapsed,1),
                            length=round(self.travelled,2), fires=self.fires, replans=self.replans,
                            collisions=self.hits if now()-self.contact_time < 3 else None,
                            danger=self.danger, detection_delay=round(self.started-self.ignition_time,2),
@@ -817,6 +1033,8 @@ class Controller(Node):
             if kind in ('clear', 'retry'):
                 self.scene = ('fire' if self.patrolling else 'warehouse') if not self.track else self.scene
                 self.observer.reset()
+                self.response = None
+                self.coverage.reset()
                 self.alarm = self.muted = False
                 self.fires = []
                 self.started = self.result = self.grow_at = None
@@ -839,13 +1057,13 @@ class Controller(Node):
                 self.send(self.fire_frame())
                 if task['halt'] or self.locked:
                     return
-                if self.fires[0][2] < self.cfg['radius']+1.19:
-                    self.grow_at = now()+5
-                if task.get('resume'):
+                if self.fires[0][2] < self.cfg['radius']+1.19 and not self.result:
+                    self.grow_at = self.sim_stamp+5
+                if self.state == 'planning':
                     self.replans += 1
-                    self.navigate(EXIT)
+                    self.plan_incident()
                 else:
-                    self.transition('paused' if task.get('paused') else 'fire', '火势扩大，等待启动逃生')
+                    self.say('火势扩大，保持停车')
                 return
             if task['halt'] or self.locked:
                 return
@@ -855,6 +1073,9 @@ class Controller(Node):
                 if kind == 'restart':
                     self.on_ready = True
                     self.scene_config = self.cfg
+                return
+            if kind == 'scout':
+                self.accept_scout(value)
                 return
             if not value or len(value)<2:
                 self.clear_route()
@@ -907,7 +1128,9 @@ class Controller(Node):
                 self.progress_at = t
         if t-self.progress_at < 7:
             return
-        if self.retries >= 2:
+        if self.retries >= 2 and self.state == 'scouting':
+            self.switch_to_exit('侦察通道持续受阻')
+        elif self.retries >= 2:
             self.stop('持续受阻，已停车，请检查路线')
             self.transition('blocked', self.notice)
             if self.fires:
@@ -915,7 +1138,10 @@ class Controller(Node):
         else:
             self.retries += 1
             self.replans += 1
-            self.navigate(self.goal)
+            if self.state == 'scouting':
+                self.plan_incident()
+            else:
+                self.navigate(self.goal)
             self.say(f'检测到停滞，重新规划 {self.retries}/2')
 
     def tick(self):
@@ -948,6 +1174,7 @@ class Controller(Node):
             self.patrol_frame()
         if not self.live and self.state in ACTIVE + ('paused',):
             self.stop('仿真位姿超时，已停车')
+        self.incident_tick(t)
         self.process_job()
         if self.live and self.on_ready and not self.job and not self.locked and (not self.serial or self.proxy):
             self.on_ready = False
@@ -955,7 +1182,8 @@ class Controller(Node):
                 self.start_patrol(self.scene_config)
             except ValueError as exc:
                 self.say(str(exc))
-        if not self.track and not (self.job and self.job['kind'] in ('grow','clear','reset','restart')):
+        if not self.track and (not self.job or (self.job['kind'] in ('preview','route','scout')
+                                                and not self.job.get('clear'))):
             self.observe(t)
         if self.dwell_until and t >= self.dwell_until and self.live and not self.job and self.state == 'patrol':
             self.dwell_until = None
@@ -968,14 +1196,14 @@ class Controller(Node):
                     self.begin({'config':self.cfg}, False)
                 except ValueError as exc:
                     self.say(str(exc))
-            elif self.grow_at and t >= self.grow_at and self.fires and not self.result:
+            elif self.grow_at and self.sim_stamp >= self.grow_at and self.fires and not self.result:
                 self.grow_at = None
                 expanded = [(x,y,round(r+.2,2)) for x,y,r in self.observer.world]
-                moving, paused = self.state=='escaping', self.state=='paused'
-                self.clear_route()
-                self.transition('planning', '火势扩大，更新警戒范围')
+                if self.state in ACTIVE:
+                    self.dwell_until = None
+                    self.clear_route()
+                    self.transition('planning', '火势扩大，重新评估退路')
                 self.schedule('grow', self.update_markers, expanded)
-                self.job.update(resume=moving, paused=paused)
             self.watch_motion(t)
         if self.started and not self.result:
             self.elapsed = t-self.started
@@ -996,6 +1224,7 @@ class Controller(Node):
                     patrol_route=self.patrol.route if self.patrolling else [],
                     observe_radius=self.patrol.radius if self.patrol else 0,
                     pending_fire=bool(self.observer.pending or self.placement))
+        self.incident_status(data, t)
         self.status.publish(String(data=json.dumps(data, ensure_ascii=False)))
 
     def update_markers(self, fires):

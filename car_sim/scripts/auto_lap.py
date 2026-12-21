@@ -9,6 +9,8 @@
 节点只负责发布 /cmd_vel_auto，最终是否执行由 cmd_mux 根据模式决定。
 """
 import math
+from pathlib import Path
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -16,6 +18,42 @@ from geometry_msgs.msg import Twist
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path as RosPath
 from std_msgs.msg import Float32, Bool
+
+
+NORMAL_MAX = 0.8
+EMERGENCY_MAX = 1.3
+PACE_TIMEOUT = 0.5  # three missed 150 ms controller updates
+BRAKE_ACCEL = 0.65  # reserve against the 1 m/s² drive limit
+REACTION = 0.15  # pose, follower and mux latency, seconds
+
+
+def braking_limit(distance, end_speed=0.0, decel=BRAKE_ACCEL):
+    # Reserve v * REACTION before braking to end_speed. Never require a
+    # lower speed than the restriction itself just to enter a narrow aisle.
+    loss = decel * REACTION
+    return max(end_speed, math.sqrt(loss**2 + end_speed**2 +
+                                    2 * decel * max(0.0, distance)) - loss)
+
+
+def aisle_limit(grid, start, goal, distance, speed):
+    # The route grid already excludes a 45 cm vehicle envelope. Check for
+    # another 50 cm of clearance around the current leg, not past a corner.
+    margin = 10  # 5 cm cells; includes the east rack aisles
+    narrow = 0.60
+    if speed <= narrow:
+        return speed
+    horizon = speed * REACTION + (speed**2 - narrow**2) / (2 * BRAKE_ACCEL)
+    mask = grid.walkable
+    rows, cols = mask.shape
+    dx, dy = (goal[0] - start[0]) / distance, (goal[1] - start[1]) / distance
+    step = 0.05  # one map cell
+    for i in range(math.ceil(min(distance, horizon) / step) + 1):
+        ahead = min(i * step, distance)
+        x, y = grid.cell(start[0] + dx * ahead, start[1] + dy * ahead)
+        if (x < margin or y < margin or x + margin >= cols or y + margin >= rows or
+                not mask[y-margin:y+margin+1, x-margin:x+margin+1].all()):
+            return min(speed, braking_limit(ahead - step, narrow))
+    return speed
 
 
 def wrap_angle(a):
@@ -59,6 +97,16 @@ class AutoLap(Node):
 
         if self.warehouse:
             self.path = []
+            self.pace = 0.0
+            self.grid = None
+            try:
+                from ament_index_python.packages import get_package_share_directory
+                from route_grid import RouteGrid
+                share = Path(get_package_share_directory('car_sim'))
+                self.grid = RouteGrid(share / 'config/warehouse_map.pgm')
+            except (ImportError, LookupError, OSError, ValueError) as error:
+                self.get_logger().warn(f'无法检查通道净空，禁用应急提速: {error}')
+            self.create_subscription(Float32, '/drill/pace', self.on_pace, 1)
         elif self.closed:
             self.path = []
             for i in range(n):
@@ -105,6 +153,12 @@ class AutoLap(Node):
 
     def on_speed_scale(self, msg):
         self.rt_scale = float(msg.data)
+
+    def on_pace(self, msg):
+        # Absolute m/s, independent of the user's retained speed multiplier.
+        value = float(msg.data)
+        self.pace = min(value, EMERGENCY_MAX) if math.isfinite(value) and value > 0 else 0.0
+        self.pace_until = time.monotonic() + PACE_TIMEOUT
 
     def on_pose(self, msg):
         p = msg.pose.position
@@ -167,10 +221,13 @@ class AutoLap(Node):
 
         scale = self.rt_scale if self.rt_scale is not None \
             else float(self.get_parameter('speed_scale').value)
-        speed = min(0.8, self.v_target * scale)
+        speed = min(NORMAL_MAX, self.v_target * scale)
         if speed < 0.01:
             self.pub.publish(cmd)
             return
+        pace = getattr(self, 'pace', 0.0)
+        if pace and time.monotonic() >= self.pace_until:
+            pace = 0.0
 
         # Correct cross-track error on this leg only. Never look through a
         # corner to the next leg, even when the next segment is very short.
@@ -191,8 +248,24 @@ class AutoLap(Node):
             self.aligning = False
         cmd.angular.z = max(-self.max_w, min(self.max_w, 2.5 * alpha))
         if not self.aligning:
-            # Brake before the waypoint (URDF linear acceleration limit: 1 m/s²).
-            brake = math.sqrt(2 * 0.65 * max(0.0, distance - tolerance))
+            room = distance - tolerance
+            if pace:
+                # Missing clearance data disables boosts, not a low fire cap.
+                grid = getattr(self, 'grid', None)
+                speed = min(speed, pace) if grid is None else aisle_limit(
+                    grid, (self.x, self.y), (tx, ty), distance, pace)
+                # Always stop at the waypoint. Start braking earlier for a
+                # sharp bend or reversal, without steering onto the next leg.
+                decel = BRAKE_ACCEL
+                if self.prev_idx + 1 < self.n:
+                    nx, ny = self.path[self.prev_idx + 1]
+                    bend = wrap_angle(math.atan2(ny - ty, nx - tx) -
+                                      math.atan2(ty - self.y, tx - self.x))
+                    if abs(bend) > 0.5:
+                        decel = 0.5
+                brake = braking_limit(room, decel=decel)
+            else:
+                brake = math.sqrt(2 * BRAKE_ACCEL * room)
             cmd.linear.x = min(speed, max(0.04, brake), 1.8 * distance) * (1 - abs(alpha))
         self.pub.publish(cmd)
 
@@ -304,6 +377,8 @@ class AutoLap(Node):
             cmd.linear.x = v
             cmd.angular.z = w
 
+        # Preserve the former drive saturation after the original track law.
+        cmd.linear.x = min(cmd.linear.x, NORMAL_MAX)
         self.pub.publish(cmd)
 
 

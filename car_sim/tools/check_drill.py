@@ -83,7 +83,7 @@ class Probe:
             self.wait(lambda s:s['state']=='paused')
             self.send('resume')
             self.wait(lambda s:s['state']=='patrol')
-            self.send('ignite', points=[[.8,5.]], config=dict(alarm=False))
+            self.send('ignite', points=[[.8,5.]], config=dict(alarm=False, strategy='direct'))
             self.wait(lambda s:s['pending_fire'] and not s['fires'], 8)
             self.wait(lambda s:s['state']=='escaping' and s['goal']==[0,14.5], 20)
             print('Escape path:',self.info['path'])

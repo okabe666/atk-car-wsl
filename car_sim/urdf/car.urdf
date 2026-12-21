@@ -249,7 +249,7 @@
       <publish_wheel_tf>true</publish_wheel_tf>
       <max_linear_acceleration>1.0</max_linear_acceleration>
       <max_angular_acceleration>2.5</max_angular_acceleration>
-      <max_linear_velocity>0.8</max_linear_velocity>
+      <max_linear_velocity>1.3</max_linear_velocity>
       <max_angular_velocity>1.8</max_angular_velocity>
     </plugin>
   </gazebo>

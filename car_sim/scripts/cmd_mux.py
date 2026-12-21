@@ -73,7 +73,10 @@ class CmdMux(Node):
         cmd = Twist()
 
         if self.mode == 'imu' and self.fresh(self.imu_time) and self.imu_cmd is not None:
-            cmd = self.imu_cmd
+            # The drive now permits emergency auto speeds. Keep the previous
+            # bidirectional IMU limit without modifying the cached input.
+            cmd.linear.x = max(-0.8, min(0.8, self.imu_cmd.linear.x))
+            cmd.angular.z = self.imu_cmd.angular.z
         elif self.mode == 'auto' and self.fresh(self.auto_time) and self.auto_cmd is not None:
             cmd = self.auto_cmd
         # stop 或数据断流 -> 零速度

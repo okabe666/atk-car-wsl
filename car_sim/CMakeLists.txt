@@ -22,6 +22,8 @@ install(PROGRAMS
   scripts/drill_rules.py
   scripts/patrol.py
   scripts/observation.py
+  scripts/scout.py
+  scripts/response.py
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

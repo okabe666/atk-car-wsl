@@ -31,6 +31,16 @@ class Observer:
         self.known = set()
         self.since = {}
         self.last = None
+        self._entered = False
+
+    def audit_position(self, pos):
+        # Simulation scoring only. Never expose this latch to the planner.
+        if not self._entered:
+            self._entered = any(math.dist(pos, f[:2]) < f[2] for f in self.world)
+
+    def assessment(self):
+        return dict(total_fires=len(self.world), missed_fires=len(self.world)-len(self.known),
+                    actual_danger=self._entered)
 
     def place(self, fires):
         self.reset()

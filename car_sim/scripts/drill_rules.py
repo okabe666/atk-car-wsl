@@ -6,11 +6,15 @@ import numpy as np
 
 EXIT = (0.0, 14.5)
 DEFAULTS = dict(count=1, radius=1.2, minimum=10, maximum=30,
-                auto=True, spread=False, alarm=True)
+                auto=True, spread=False, alarm=True, strategy='scout', budget=120)
 
 
 def settings(raw):
     cfg = {k: raw.get(k, v) for k, v in DEFAULTS.items()}
+    if cfg['strategy'] not in ('scout', 'direct', 'timed'):
+        raise ValueError('应急策略无效')
+    if type(cfg['budget']) is not int or not 1 <= cfg['budget'] <= 3600:
+        raise ValueError('限时侦察须为 1–3600 秒的整数')
     for k in ('count', 'minimum', 'maximum'):
         if type(cfg[k]) is not int:
             raise ValueError('数量和倒计时须为整数')

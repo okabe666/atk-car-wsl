@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Persistent ATK drill console. The drill centre owns all simulation state."""
+import base64
 import json
 import math
 import os
@@ -7,9 +8,11 @@ from pathlib import Path
 import subprocess
 import time
 import tkinter as tk
+import tkinter.font
+import zlib
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 
 TITLE = '仓库路径规划 · ATK'
@@ -20,13 +23,21 @@ VIEWS = {'first': '第一人称', 'third': '跟车', 'overview': '俯视'}
 STATES = {'idle': '待命', 'planning': '规划中', 'running': '行驶中', 'paused': '已暂停',
           'stopped': '已停止', 'arrived': '已到达', 'waiting': '等待中', 'fire': '火警',
           'escaping': '疏散中', 'safe': '已脱险', 'blocked': '受阻', 'error': '异常',
-          'switching': '切换中', 'patrol': '巡检中'}
+          'switching': '切换中', 'patrol': '巡检中', 'scouting': '侦察中'}
+STRATEGIES = {'scout': '先侦察', 'direct': '立即撤离', 'timed': '限时侦察'}
+# Codes 1..6 are the global grid classes; bit 7 is independent of the class.
+CLASSES = [('未观测', '#a9b4c8'), ('已观测', '#86d9bd'), ('过期', '#c5a0eb'),
+           ('未安全确认', '#bb8b67'), ('危险', '#f34e58'), ('警戒', '#ffc451')]
+VISIBLE = '#00bce6'
 EMPTY = dict(scene='warehouse', sim=False, board=False, map='unknown', proxy=False, port='',
              source='', speed=None, view='', state='waiting', notice='', pose=None, goal=None,
              path=[], trail=[], patrol=False, patrol_points=[], patrol_labels=[], patrol_index=0,
              laps=0, patrol_route=[], observe_radius=0., pending_fire=False,
              fires=[], countdown=None, muted=False, alarm=False, locked=False,
              remaining=None, elapsed=None, replans=None, result=None,
+             strategy='scout', budget=120, phase='', can_evac=False, retreat='', scout_time=0.,
+             coverage=0., covered_area=0., unknown_area=0., danger_area=0., warning_area=0.,
+             stale_area=0., actual_speed=None, pace=None, layer='',
              imu_online=False, calibrating=False, driving=False, tilt=(0,0), velocity=(0,0))
 NAVY, INK, SLATE = '#10283d', '#16344b', '#526c81'
 BLUE, TEAL, RED, ORANGE = '#1260c5', '#007967', '#bc2334', '#c74510'
@@ -59,7 +70,16 @@ def fire_config(values):
         raise ValueError('危险半径须为 0.6 至 2.5 米')
     if not 1 <= lo <= hi <= 3600:
         raise ValueError('定时范围须为 1 至 3600 秒，下限不能大于上限')
+    if values['strategy'] not in STRATEGIES:
+        raise ValueError('请选择应急策略')
+    try:
+        budget = int(values['budget'])
+    except (ValueError, OverflowError):
+        budget = 0
+    if not 1 <= budget <= 3600:
+        raise ValueError('侦察限时须为 1 至 3600 秒的整数')
     return dict(count=count, radius=radius, minimum=lo, maximum=hi,
+                strategy=values['strategy'], budget=budget,
                 auto=values['auto'], spread=values['spread'], alarm=values['alarm'])
 
 
@@ -69,7 +89,7 @@ def track(scene):
 
 def detected(s):
     # An armed timer or an unobserved fire is not an alarm, even in the fire scene.
-    return bool(s['fires'] or s['alarm'] or s['state'] in ('fire', 'escaping'))
+    return bool(s['fires'] or s['alarm'] or s['phase'] or s['state'] in ('fire', 'scouting', 'escaping'))
 
 
 def show_patrol(s):
@@ -104,6 +124,10 @@ class Atlas:
         self.crop = l, t, r, b
         base = Image.fromarray(rgb[t:b, l:r][::-1])
         self.layers = {'warehouse': (base, self.origin[0]+l*.05, self.origin[1]+b*.05)}
+        self.palette = np.zeros((256, 4), dtype=np.uint8)
+        for i, (_, color) in enumerate(CLASSES, 1):
+            self.palette[i] = *ImageColor.getrgb(color), 210
+        self.palette[128:] = self.palette[:128]
         # Static references only; the active route always comes from /drill/status.
         race = np.loadtxt(directory / 'race_path.txt', usecols=(0, 1))
         angle = np.linspace(0, math.tau, 181)
@@ -116,6 +140,32 @@ class Atlas:
             for color, width in [(SLATE, 27), (PAPER, 24), ('#aec6d6', 1)]:
                 draw.line(pts, fill=color, width=width, joint='curve')
             self.layers[name] = img, left, top
+
+    def observed(self, encoded):
+        """Decode a bounded PGM-sized frame. Never retain an old layer on a bad frame."""
+        count = self.walkable.size
+        if not isinstance(encoded, str) or not encoded or len(encoded) > count*2:
+            return None
+        try:
+            stream = zlib.decompressobj()
+            raw = stream.decompress(base64.b64decode(encoded, validate=True), count+1)
+        except (ValueError, zlib.error):
+            return None
+        if len(raw) != count or not stream.eof or stream.unused_data:
+            return None
+        l, t, r, b = self.crop
+        cells = np.frombuffer(raw, np.uint8).reshape(self.walkable.shape)[t:b, l:r][::-1]
+        base = self.layers['warehouse'][0].copy()
+        tint = Image.fromarray(self.palette[cells])
+        base.paste(tint, mask=tint)
+        # Highlight the true line-of-sight footprint, keeping hazard colours legible.
+        visible = cells >= 128
+        inside = visible[2:-2, 2:-2] & visible[:-4, 2:-2] & visible[4:, 2:-2]
+        inside &= visible[2:-2, :-4] & visible[2:-2, 4:]
+        mask = visible.astype(np.uint8)*255
+        mask[2:-2, 2:-2][inside] = 60
+        base.paste(VISIBLE, (0, 0, *base.size), Image.fromarray(mask))
+        return base
 
     def selectable(self, x, y):
         col = math.floor((x-self.origin[0])/self.resolution)
@@ -134,6 +184,7 @@ class MapView(tk.Canvas):
         self.drafts = []
         self.mode = None
         self.layer = 'warehouse'
+        self.encoded, self.survey = '', None
         self.zoom = 1.
         self.offset = (0., 0.)
         self.scale = 0.
@@ -207,6 +258,8 @@ class MapView(tk.Canvas):
         if min(cw, ch) < 8:
             return
         image, self.left, self.top = self.atlas.layers[self.layer]
+        if self.survey is not None:
+            image = self.survey
         w, h = image.size
         ratio = min((cw-4)/w, (ch-4)/h)*self.zoom
         self.scale = ratio/self.atlas.resolution
@@ -227,9 +280,15 @@ class MapView(tk.Canvas):
     def update_state(self, status, drafts, mode):
         self.status, self.drafts, self.mode = status, drafts, mode
         layer = status['scene'] if track(status['scene']) else 'warehouse'
+        encoded = status['layer'] if layer == 'warehouse' else ''
+        changed = encoded != self.encoded
+        if changed:
+            self.encoded, self.survey = encoded, self.atlas.observed(encoded)
         if layer != self.layer:
             self.layer = layer
             self.reset()
+        elif changed:
+            self.render()
         else:
             self.overlay()
 
@@ -244,7 +303,8 @@ class MapView(tk.Canvas):
             x, y = self.screen(*EXIT)
             # Leave the actual target free for the goal and the car.
             self.create_text(x+18, y, text='出口', anchor='w', font=font(12, True), fill=TEAL, tags='live')
-            if car and s['observe_radius'] and (patrol or s['pending_fire'] or s['countdown'] is not None):
+            if (self.survey is None and car and s['observe_radius'] and
+                    (patrol or s['pending_fire'] or s['countdown'] is not None)):
                 x, y = car
                 r = s['observe_radius']*self.scale
                 self.create_oval(x-r, y-r, x+r, y+r, outline=OBSERVE, dash=(5, 3), width=2,
@@ -258,7 +318,7 @@ class MapView(tk.Canvas):
                              joinstyle='round', tags=('live', 'trail'))
         if len(s['path']) >= 2:
             route = [self.screen(*p) for p in s['path']]
-            if car and s['state'] in ('running', 'patrol', 'escaping', 'paused'):
+            if car and s['state'] in ('running', 'patrol', 'scouting', 'escaping', 'paused'):
                 route[0] = car
             self.create_line(route, width=4, fill=PAPER, joinstyle='round', tags='live')
             self.create_line(route, width=3, fill=BLUE, joinstyle='round', tags=('live', 'remaining'))
@@ -298,7 +358,8 @@ class MapView(tk.Canvas):
             color = TEAL if i < s['patrol_index'] else BLUE if i == s['patrol_index'] else SLATE
             # Offset labels near the car, goal or another label on a small map.
             for dx, dy in [(0, 0), (26, 0), (-26, 0), (0, -26), (0, 26),
-                           (20, -20), (-20, -20), (20, 20), (-20, 20)]:
+                           (20, -20), (-20, -20), (20, 20), (-20, 20),
+                           (40, 0), (-40, 0), (40, 20), (-40, 20), (40, -20), (-40, -20)]:
                 a, b = x+dx, y+dy
                 if (9 <= a <= w-9 and 9 <= b <= h-9 and
                         all((a-u)**2+(b-v)**2 >= d*d for u, v, d in reserved)):
@@ -449,11 +510,15 @@ class Console:
         patrol = tk.Frame(foot, bg=SOFT)
         patrol.pack(fill='x', pady=(0, 3))
         self.button(patrol, 'patrol', '纯巡检').pack(side='left', ipadx=31)
+        self.button(patrol, 'evac', '立即撤离')
         self.button(patrol, 'clear_trace', '清除轨迹').pack(side='right', ipadx=31)
         self.label(patrol, 'progress', size=13, bold=True, width=1).pack(fill='both', expand=True)
+        self.coverage_bar = tk.Frame(self.labels['progress'], bg=TEAL, height=3)
         self.info = bar = tk.Frame(foot, bg=PAPER)
         bar.pack(fill='x', pady=(0, 5))
         self.label(bar, 'state', size=16, bold=True).pack(side='left', padx=(3, 10))
+        self.label(bar, 'telemetry', color=TEAL, size=12, anchor='w', width=1)
+        self.info_fonts = {}
         self.label(bar, 'notice', anchor='w', width=1).pack(fill='x', expand=True)
         self.label(bar, 'hint', color=SLATE, size=13, anchor='w', width=1).pack(fill='x', expand=True)
 
@@ -488,6 +553,12 @@ class Console:
             line.pack(fill='x', pady=1)
             tk.Frame(line, width=10, height=10, bg=color).pack(side='left', padx=(3, 5))
             self.label(line, key, text, SLATE, 12).pack(side='left')
+        self.survey_legend = tk.Frame(left, bg=FIELD)
+        for text, color in [*CLASSES, ('当前可见', VISIBLE)]:
+            line = tk.Frame(self.survey_legend, bg=FIELD)
+            line.pack(fill='x')
+            tk.Frame(line, width=9, height=9, bg=color).pack(side='left', padx=(0, 2))
+            self.label(line, 'legend'+text, text, SLATE, 11).pack(side='left')
         for key, text, fn in [('imu', '体感驾驶', None), ('exit', '选出口', lambda: self.pick(list(EXIT))),
                               ('cancel', '取消选点', self.cancel), ('debug', '调试起点', self.debug),
                               ('result', '演练记录', self.show_result)]:
@@ -516,9 +587,26 @@ class Console:
                              highlightbackground='#debfa3', highlightcolor=ORANGE)
             entry.bind('<space>', self.stop_key)
             entry.pack(side='left', expand=True)
+        strategy = tk.Frame(panel, bg=panel['bg'])
+        strategy.pack(fill='x', pady=1)
+        choice = self.fields['strategy'] = tk.StringVar(strategy, 'scout')
+        self.strategy_buttons = {}
+        for value, text in STRATEGIES.items():
+            option = tk.Radiobutton(strategy, variable=choice, value=value, text=text,
+                                    bg=panel['bg'], fg=INK, activebackground=SOFT,
+                                    font=font(13), takefocus=0, highlightthickness=0, bd=0, pady=0)
+            option.bind('<space>', self.stop_key)
+            option.pack(side='left', expand=True)
+            self.strategy_buttons[value] = option
+        budget = self.fields['budget'] = tk.StringVar(strategy, '120')
+        entry = tk.Entry(strategy, textvariable=budget, width=5, justify='center', relief='flat',
+                         highlightthickness=1, highlightbackground='#debfa3', highlightcolor=ORANGE)
+        entry.bind('<space>', self.stop_key)
+        entry.pack(side='left')
+        self.label(strategy, 'fieldbudget', '秒', size=13).pack(side='left', padx=3)
         flags = tk.Frame(panel, bg=panel['bg'])
         flags.pack(fill='x')
-        for name, title, default in [('auto', '自动疏散', True), ('spread', '火势蔓延', False), ('alarm', '警报声', True)]:
+        for name, title, default in [('auto', '自动启动应急', True), ('spread', '火势蔓延', False), ('alarm', '警报声', True)]:
             var = self.fields[name] = tk.BooleanVar(flags, default)
             tk.Checkbutton(flags, variable=var, text=title, font=font(13), fg=INK, bg=panel['bg'],
                            activebackground=panel['bg'], takefocus=0, highlightthickness=0,
@@ -547,15 +635,26 @@ class Console:
                 card.configure(pady=1 if compact else 5)
             self.labels['title'].configure(text='ATK' if compact else 'ATK  /  演练')
         self.adapt_stage()
+        self.update_info()
 
     def adapt_stage(self, height=None):
         h = (height or self.stage.winfo_height()) - (6 if self.compact else 14)
         right = sum(self.buttons[k].winfo_reqheight()+4 for k in ('imu', 'exit', 'cancel', 'debug', 'result'))
         zoom = right + self.zoom_box.winfo_reqheight()
-        legend = (self.labels['north'].winfo_reqheight() + self.legend.winfo_reqheight() +
-                  sum(card.winfo_reqheight()+5 for card in self.metrics))
+        survey = self.map.survey is not None
+        room = h - self.labels['north'].winfo_reqheight()
+        if survey:
+            room -= self.survey_legend.winfo_reqheight()
+        for card in self.metrics:
+            room -= card.winfo_reqheight()+5
+            if room < 0 and card.winfo_manager():
+                card.pack_forget()
+            elif room >= 0 and not card.winfo_manager():
+                card.pack(fill='x', pady=(5, 0))
+        legend = h-room + (0 if survey else self.legend.winfo_reqheight())
         for obj, threshold, opts in [(self.coords, legend+245, dict(side='top', fill='x', pady=9)),
-                                     (self.legend, legend, dict(side='bottom', fill='x')),
+                                     (self.legend, h+1 if survey else legend, dict(side='bottom', fill='x')),
+                                     (self.survey_legend, 0 if survey else h+1, dict(side='bottom', fill='x')),
                                      (self.help, zoom+self.help.winfo_reqheight()+16, dict(side='bottom', pady=8)),
                                      (self.zoom_box, zoom, dict(side='bottom', fill='x'))]:
             if h < threshold and obj.winfo_manager():
@@ -730,15 +829,15 @@ class Console:
         if s['locked'] or 'emergency' in self.hold:
             return False
         circuit = track(s['scene'])
-        busy = state in ('running', 'patrol', 'paused', 'planning', 'escaping')
+        busy = state in ('running', 'patrol', 'paused', 'planning', 'scouting', 'escaping')
         if action == 'imu':
             return (s['sim'] and s['board'] and s['imu_online'] and not self.burning and
                     (s['source'] != 'proxy' or s['proxy']) and not s['calibrating'] and 'scene' not in self.hold)
         if (s['driving'] or s['calibrating'] or 'imu' in self.hold) and action in (
-                'start', 'patrol', 'pause', 'resume', 'select', 'home', 'debug', 'debug_start', 'scene', 'source'):
+                'start', 'patrol', 'pause', 'resume', 'evac', 'select', 'home', 'debug', 'debug_start', 'scene', 'source'):
             return False
-        if action in ('start', 'patrol', 'pause', 'resume', 'home', 'scene', 'speed'):
-            if s['source'] == 'board' or not self.ready_source(s['source']):
+        if action in ('start', 'patrol', 'pause', 'resume', 'evac', 'home', 'scene', 'speed'):
+            if s['source'] == 'board' or not self.ready_source(s['source']) or 'source' in self.hold:
                 return False
         if action == 'scene':
             if value == 'warehouse' and (self.burning or s['pending_fire'] or s['scene'] == 'fire'):
@@ -752,10 +851,17 @@ class Console:
             return False
         if action in ('speed', 'view'):
             return s[action] != value or value == 'overview'
+        if self.burning and action in ('evac', 'pause', 'resume', 'start'):
+            if circuit or s['result'] is not None or any(k in self.hold for k in ('clear_fire', 'evac', 'pause', 'resume')):
+                return False
+        if action == 'evac':
+            return (s['can_evac'] is True and s['phase'] == 'scout' and
+                    state in ('scouting', 'paused', 'planning', 'fire'))
         if action == 'start' and (state == 'fire' or self.restart_escape()):
-            return True  # Manual evacuation, never ordinary navigation.
+            return True  # Start the selected response or explicitly restart evacuation.
         if action == 'pause':
-            return state in ('running', 'patrol', 'escaping')
+            return (state in ('running', 'patrol', 'scouting', 'escaping') or
+                    (state == 'planning' and s['phase'] in ('scout', 'escape')))
         if action == 'resume':
             return state == 'paused'
         if action == 'retry':
@@ -816,7 +922,7 @@ class Console:
                         'debug_start', 'imu', 'patrol'):
             self.expected = None
         if action in ('stop', 'emergency'):
-            for k in ('start', 'patrol', 'imu', 'scene', 'arm', 'ignite', 'pause', 'resume'):
+            for k in ('start', 'patrol', 'imu', 'scene', 'arm', 'ignite', 'pause', 'resume', 'evac'):
                 self.hold.pop(k, None)
         if action not in ('select', 'stop'):
             self.hold[action] = now+(.95 if action in ('scene', 'ignite', 'start', 'patrol', 'emergency') else .45)
@@ -837,6 +943,12 @@ class Console:
             self.schedule_layout()
         if changed or (not old['patrol'] and s['patrol']):
             self.hold.pop('scene', None)
+        if s['phase'] == 'escape':
+            self.hold.pop('evac', None)
+        if s['state'] == 'paused':
+            self.hold.pop('pause', None)
+        elif old['state'] == 'paused':
+            self.hold.pop('resume', None)
         if (changed or old['source'] != s['source'] or old['locked'] != s['locked']
                 or s['state'] == 'switching' or (detected(s) and not detected(old))
                 or (s['pending_fire'] and not old['pending_fire'])):
@@ -889,7 +1001,17 @@ class Console:
             if self.restart_escape():
                 return '已停车，点重新疏散从当前位置重算' if s['source'] != 'board' else '已停车，解除火警后重新巡检'
             if s['state'] == 'fire':
-                return '按启动疏散避险，或解除火警' if s['source'] != 'board' else '请用实板启动疏散，或解除火警'
+                return '请用实板启动应急，或解除火警' if s['source'] == 'board' else '按启动应急执行所选策略，或解除火警'
+            if s['phase'] and s['state'] in ('scouting', 'escaping', 'paused', 'planning'):
+                if s['source'] == 'board':
+                    return '请在实板操作 · 空格停止'
+                if s['state'] == 'paused':
+                    if self.allowed('evac'):
+                        return '撤离仅切换任务，点继续才发车 · 空格停止'
+                    return '已暂停 · 点继续才发车 · 空格停止'
+                if self.allowed('evac'):
+                    return '立即撤离结束侦察 · 蓝线为规划 · 空格停止'
+                return '粉：已走 · 蓝：规划 · 空格停止'
             return '体感已禁用 · 空格停止 · 解除后可继续巡检'
         if s['state'] == 'switching' or not s['sim']:
             return '等待仿真就绪'
@@ -965,6 +1087,13 @@ class Console:
         self.paint('emergency', True, 'red', '紧停锁定' if s['locked'] else '紧急停止')
         self.paint('stop', True, 'stop')
         self.paint('clear_trace', self.allowed('clear_trace'), 'map')
+        # Reuse the patrol slot during an alarm. Enter stays bound to explicit start,
+        # never to an in-motion evacuation or a resume from pause.
+        visible, hidden = ('evac', 'patrol') if self.burning else ('patrol', 'evac')
+        if not self.buttons[visible].winfo_manager():
+            self.buttons[hidden].pack_forget()
+            self.buttons[visible].pack(side='left', ipadx=31, before=self.labels['progress'])
+        self.paint('evac', self.allowed('evac'), 'red')
         self.paint('patrol', self.allowed('patrol'), 'green',
                    '巡检中' if s['state'] == 'patrol' else '继续巡检' if s['patrol'] else '纯巡检')
         self.paint('home', self.allowed('home'), 'warm' if self.confirm == ('home', None) else 'normal',
@@ -978,7 +1107,7 @@ class Console:
         elif self.mode == 'points':
             self.paint('start', len(self.drafts) == self.target_count, 'orange', '确认起火')
         elif s['state'] == 'fire' or self.restart_escape():
-            self.paint('start', self.allowed('start'), 'orange', '重新疏散' if self.restart_escape() else '启动疏散')
+            self.paint('start', self.allowed('start'), 'orange', '重新疏散' if self.restart_escape() else '启动应急')
         else:
             self.paint('start', self.allowed('start'), 'blue', '自动行驶' if track(s['scene']) else '确认出发')
         self.paint('ignite', self.allowed('ignite') and not self.mode, 'orange')
@@ -988,7 +1117,7 @@ class Console:
                    '解除火警' if self.burning else '清除火源' if s['pending_fire'] else
                    '取消定时' if s['countdown'] is not None else '解除火警')
         self.paint('mute', self.allowed('mute'), 'warm' if s['muted'] else 'normal', '恢复声音' if s['muted'] else '静音')
-        self.paint('settings', True, 'warm', '收起设置 ▾' if self.expanded else '火源设置 ▴')
+        self.paint('settings', True, 'warm', '收起设置 ▾' if self.expanded else '火灾设置 ▴')
         self.paint('imu', self.allowed('imu'), 'green' if s['driving'] else 'blue',
                    '校准中' if s['calibrating'] else '重新归零' if s['driving'] else '体感驾驶' if s['imu_online'] else '体感离线')
         self.paint('exit', self.allowed('select') and not self.mode, 'map')
@@ -998,9 +1127,28 @@ class Console:
         for key in ('plus', 'minus', 'fit'):
             self.paint(key, True, 'map')
         self.update_info()
+        had_survey = self.map.survey is not None
         self.map.update_state(s, self.drafts, self.mode)
+        if had_survey != (self.map.survey is not None):
+            self.adapt_stage()
         if self.result_window:
             self.retry_button.configure(state='normal' if self.allowed('retry') else 'disabled')
+
+    def fit_text(self, key, text, width):
+        # A long controller notice must not displace the speed or safety controls.
+        if key not in self.info_fonts:
+            self.info_fonts[key] = tkinter.font.Font(root=self.root, font=self.labels[key]['font'])
+        measure = self.info_fonts[key].measure
+        if measure(text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while hi-lo > 1:
+            mid = (lo+hi)//2
+            if measure(text[:mid]+'…') <= width:
+                lo = mid
+            else:
+                hi = mid
+        return text[:lo]+'…'
 
     def update_info(self):
         s = self.s
@@ -1038,7 +1186,11 @@ class Console:
             elif not s['notice']:
                 notice = '可继续巡检或切换场景' if s['patrol'] else '可开始纯巡检或切回仓库'
         elif self.burning:
-            progress = '红：已发现火点 · 蓝：疏散路线'
+            strategy = STRATEGIES.get(s['strategy'], '应急')
+            limit = f"/{s['budget']}" if s['strategy'] == 'timed' else ''
+            progress = f"{strategy}  覆盖{math.floor(s['coverage']*10)/10:.1f}%"
+            if s['strategy'] != 'direct':
+                progress += f"  {s['scout_time']:.0f}{limit}s"
         elif s['observe_radius'] and (s['countdown'] is not None or s['pending_fire']):
             progress = f"紫圈：观测半径 {s['observe_radius']:g} m"
         if s['driving'] and not self.burning:
@@ -1048,19 +1200,43 @@ class Console:
         if self.expected:
             notice = '正在等待目标预览…'
         if self.burning:
-            notice = STATES[s['state']]+' · '+(s['notice'] or '请确认现场安全')
+            phase = {'scout': '侦察', 'escape': '撤离'}.get(s['phase'], '')
+            task = STATES[s['state']]
+            if s['state'] in ('planning', 'paused'):
+                task = phase + task
+            notice = task+' · '+(s['notice'] or '请确认现场安全')
         elif s['pending_fire']:
             notice = '待观测 · '+notice
         elif s['countdown'] is not None:
             notice = f"定时起火 {max(0, math.ceil(s['countdown']))} s · "+notice
-        self.labels['progress'].configure(text=progress if self.online else '等待连接')
+        width = max(410, self.root.winfo_width()) - 14
+        self.labels['progress'].configure(text=self.fit_text('progress', progress, width-152) if self.online else '等待连接')
+        if self.online and self.burning and s['strategy'] != 'direct':
+            self.coverage_bar.place(x=0, rely=1, anchor='sw', relwidth=s['coverage']/100.)
+        else:
+            self.coverage_bar.place_forget()
         if not self.online:
             notice = '状态已过期，地图为最后一帧' if self.last_status else '等待演练中心状态'
         if self.until:
             notice = self.feedback
         self.labels['state'].configure(text=state, fg=color)
-        self.labels['notice'].configure(text=notice.replace('\n', ' '), fg=ORANGE if self.until else INK)
-        self.labels['hint'].configure(text=self.guidance(), fg=RED if self.burning else SLATE)
+        width -= self.labels['state'].winfo_reqwidth()+14
+        telemetry = self.labels['telemetry']
+        if self.burning and self.online:
+            speed = (f"实速 {s['actual_speed']:.2f}" if s['actual_speed'] is not None else
+                     f"指令 {s['velocity'][0]:.2f}")
+            target = '—' if s['pace'] is None else f"{s['pace']:.2f}"
+            retreat = s['retreat'] or '待评估'
+            text = f'{speed} / 目标{target} m/s  退路：{retreat}'
+            telemetry.configure(text=self.fit_text('telemetry', text, width))
+            if not telemetry.winfo_manager():
+                telemetry.pack(fill='x', before=self.labels['hint'])
+        elif telemetry.winfo_manager():
+            telemetry.pack_forget()
+        self.labels['notice'].configure(text=self.fit_text('notice', notice.replace('\n', ' '), width),
+                                        fg=ORANGE if self.until else INK)
+        self.labels['hint'].configure(text=self.fit_text('hint', self.guidance(), width),
+                                      fg=RED if self.burning else SLATE)
 
     def show_result(self):
         if self.result_window:
@@ -1080,20 +1256,39 @@ class Console:
         win.bind('<KeyRelease-space>', self.release_space)
         win.bind('<FocusOut>', self.release_space, add='+')
         color = TEAL if data['success'] else RED
-        tk.Label(win, text='演练成功' if data['success'] else '演练未完成', font=font(21, True),
-                 fg=PAPER, bg=color, pady=10).pack(fill='x')
-        tk.Label(win, text=data['reason'], wraplength=330, font=font(15, True),
-                 fg=INK, bg=PAPER, pady=8).pack(fill='x')
+        title = '演练成功' if data['success'] else '演练未完成'
+        if data['success'] and 'coverage' in data:
+            title = '安全撤离 · 全区已查' if data['coverage'] == 100 else '安全撤离 · 部分区域未查'
+        tk.Label(win, text=title, font=font(21, True),
+                 fg=PAPER, bg=color, pady=5).pack(fill='x')
+        tk.Label(win, text=data['reason'], wraplength=370, font=font(15, True),
+                 fg=INK, bg=PAPER, pady=5).pack(fill='x')
+        if 'coverage' in data:
+            strategy = STRATEGIES.get(data.get('strategy'), '应急侦察')
+            if data.get('strategy') == 'timed' and 'budget' in data:
+                strategy += f" {data['budget']} 秒"
+            summary = ' · '.join(filter(None, [strategy, data.get('scout_reason'), data.get('retreat')]))
+            tk.Label(win, text=summary, wraplength=370, font=font(13),
+                     fg=SLATE, bg=PAPER, pady=3).pack(fill='x')
         grid = tk.Frame(win, bg=PAPER)
         grid.pack(fill='x', padx=12)
         collisions = data['collisions']
         items = [('用时', f"{data['time']:.1f} 秒"), ('行程', f"{data['length']:.2f} 米"),
                  ('重规划', f"{data['replans']} 次"), ('碰撞', '未统计' if collisions is None else f'{collisions} 次'),
-                 ('火源', f"{len(data['fires'])} 处"), ('进入危险区', '是' if data['danger'] else '否')]
+                 ('已发现火源', f"{len(data['fires'])} 处"), ('进入已知危险区', '是' if data['danger'] else '否')]
+        if 'coverage' in data:
+            items += [('侦察用时', f"{data['scout_time']:.1f} 秒"), ('撤离用时', f"{data['escape_time']:.1f} 秒"),
+                      ('火源总数', f"{data['total_fires']} 处"), ('漏报', f"{data['missed_fires']} 处"),
+                      ('覆盖率', f"{math.floor(data['coverage']*10)/10:.1f}%"), ('实际进入危险区', '是' if data['actual_danger'] else '否')]
+            if 'peak_speed' in data:
+                items.append(('峰值速度', f"{data['peak_speed']:.2f} m/s"))
+            items += [(name, f"{data[key+'_area']:.2f} m²") for key, name in (
+                ('covered', '已观测'), ('unknown', '未知'), ('danger', '危险'),
+                ('warning', '警戒'), ('stale', '过期'))]
         for i, (label, value) in enumerate(items):
             grid.columnconfigure(i % 2, weight=1, uniform='stat')
-            tk.Label(grid, text=f'{label}  {value}', font=font(14), bg=SOFT, fg=INK,
-                     pady=7).grid(row=i//2, column=i%2, padx=2, pady=2, sticky='ew')
+            tk.Label(grid, text=f'{label}  {value}', font=font(13), bg=SOFT, fg=INK,
+                     pady=0).grid(row=i//2, column=i%2, padx=2, pady=1, sticky='ew')
         for i, (x, y, r) in enumerate(data['fires'], 1):
             tk.Label(win, text=f'火点 {i}    ({x:.2f}, {y:.2f}) m    半径 {r:g} m',
                      font=font(13), bg=PAPER, fg=ORANGE).pack()
@@ -1107,9 +1302,10 @@ class Console:
             self.retry_button = b
         self.retry_button.configure(state='normal' if self.allowed('retry') else 'disabled')
         win.update_idletasks()
-        x = max(0, self.root.winfo_rootx()+(self.root.winfo_width()-360)//2)
-        y = self.root.winfo_rooty()+max(60, (self.root.winfo_height()-win.winfo_reqheight())//2)
-        win.geometry(f'360x{win.winfo_reqheight()}+{x}+{max(0, y)}')
+        w, h = 400, win.winfo_reqheight()
+        x = min(win.winfo_screenwidth()-w, self.root.winfo_rootx()+(self.root.winfo_width()-w)//2)
+        y = min(win.winfo_screenheight()-h-40, self.root.winfo_rooty()+max(40, (self.root.winfo_height()-h)//2))
+        win.geometry(f'{w}x{h}+{max(0, x)}+{max(0, y)}')
 
     def close_result(self):
         if self.result_window:
