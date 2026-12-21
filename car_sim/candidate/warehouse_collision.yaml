@@ -1,0 +1,8 @@
+# Project coordinates: row 0 is south; row increases with world +Y.
+image: warehouse_collision.pgm
+mode: trinary
+resolution: 0.05
+origin: [-14.3, -15.5, 0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.25
