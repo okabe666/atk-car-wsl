@@ -1,0 +1,10 @@
+* text=auto
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.py text eol=lf
+*.pgm binary
+*.png binary
+*.DAE -text
+*.dae -text
+*.sdf -text
+*.urdf -text

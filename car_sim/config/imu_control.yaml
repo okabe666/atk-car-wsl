@@ -1,0 +1,28 @@
+imu_control:
+  ros__parameters:
+    # 死区：倾角小于这个值时不动（度）
+    deadzone_deg: 5.0
+    # 满量程：倾角达到这个值时输出最大速度（度）
+    full_scale_deg: 25.0
+    # 最大线速度 m/s / 最大角速度 rad/s
+    max_linear_speed: 0.5
+    max_angular_speed: 1.2
+    # 互补滤波系数，越大越信任陀螺仪
+    alpha: 0.98
+    # 方向反了就翻转这两个开关
+    invert_pitch: false
+    invert_roll: false
+    # 控制频率与 IMU 断流判据
+    publish_rate: 50.0
+    imu_timeout: 0.5
+
+    # ---- 抗抖动参数 ----
+    # 倾斜必须持续这么久才发指令（过滤瞬时噪声尖峰）
+    persist_s: 0.3
+    # 输出死区：小于这个速度直接归零，防止"微动"
+    cmd_deadband_linear: 0.02
+    cmd_deadband_angular: 0.04
+    # 开机陀螺仪零偏校准时长（秒），期间请让板子保持静止
+    gyro_calib_s: 1.0
+    # 角度低通系数（0~1，越大越平滑但反应越慢；0 表示关闭）
+    angle_lpf_alpha: 0.88

@@ -1,0 +1,26 @@
+# The board SDK, generated fonts, backups and binaries are local only.
+/atk_car_app/*
+!/atk_car_app/tools/
+/atk_car_app/tools/*
+!/atk_car_app/tools/board_tcp_client.py
+!/atk_car_app/tools/board_pty_server.py
+/car_sim/tools/vm/
+/logs/
+**/__pycache__/
+*.py[cod]
+*.log
+*.lock
+*.pid
+.env*
+.venv/
+build/
+install/
+log/
+*.bin
+*.hex
+*.elf
+*.zip
+*.pem
+*.key
+*.pfx
+*.vhdx
