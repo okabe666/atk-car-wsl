@@ -9,6 +9,8 @@
   port / baud / prefix / acc_unit / gyro_unit / frame_id / debug
 """
 import re
+import hashlib
+from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
 import threading
 import time
@@ -55,6 +57,10 @@ class ImuSerial(Node):
         self.debug = bool(self.get_parameter('debug').value)
         self.scene = str(self.get_parameter('scene').value)
         self.switching = False
+        self.map_version = None
+        if self.scene in ('warehouse', 'fire'):
+            pgm = Path(get_package_share_directory('car_sim')) / 'config/warehouse_map.pgm'
+            self.map_version = hashlib.sha256(pgm.read_bytes()).hexdigest()[:16]
 
         if serial is None:
             self.get_logger().error('未安装 pyserial')
@@ -207,8 +213,10 @@ class ImuSerial(Node):
                 if self.ser is None:
                     self.ser = serial.Serial(self.port, self.baud, timeout=1.0)
                     self.ser.reset_input_buffer()
-                    self.ser.readline()
                     self.get_logger().info('串口已打开：' + self.port)
+                    if self.map_version:
+                        self.ser.write(b'#MAP?\n')
+                        self.get_logger().info('地图版本待核对，WSL=' + self.map_version)
                 raw = self.ser.readline()
                 if not raw:
                     self.send_status_if_due()
@@ -216,7 +224,13 @@ class ImuSerial(Node):
                 line = raw.decode('utf-8', errors='ignore').strip()
                 if not line:
                     continue
-                if line.startswith('@'):
+                if line.startswith('@MAP ') and self.map_version:
+                    version = line[5:].strip().lower()
+                    if version == self.map_version:
+                        self.get_logger().info('板端与 WSL 地图版本一致：' + version)
+                    else:
+                        self.get_logger().warn(f'地图版本不同：板端={version} WSL={self.map_version}')
+                elif line.startswith('@'):
                     self.handle_board_cmd(line)
                 elif self.prefix and line.startswith(self.prefix):
                     self.parse_and_publish(line)

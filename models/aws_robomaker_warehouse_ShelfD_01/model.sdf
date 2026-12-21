@@ -16,7 +16,7 @@
       <collision name="collision">
         <geometry>
           <mesh>
-            <uri>file://models/aws_robomaker_warehouse_ShelfD_01/meshes/aws_robomaker_warehouse_ShelfD_01_collision.DAE</uri>
+            <uri>file://models/aws_robomaker_warehouse_ShelfD_01/meshes/aws_robomaker_warehouse_ShelfD_01_upper.DAE</uri>
             <scale>1 1 1</scale>
           </mesh>
         </geometry>
@@ -32,6 +32,32 @@
         </friction>
           </surface>
       </collision>
+      <!-- ATK supports -->
+      <collision name="support_0">
+        <pose>-1.93100 -0.31500 0.12450 0 0 0</pose>
+        <geometry><box><size>0.05600 0.25000 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_1">
+        <pose>-1.93100 0.41700 0.12450 0 0 0</pose>
+        <geometry><box><size>0.05600 0.03200 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_2">
+        <pose>0.01400 -0.31500 0.12450 0 0 0</pose>
+        <geometry><box><size>0.05600 0.25000 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_3">
+        <pose>0.01400 0.41700 0.12450 0 0 0</pose>
+        <geometry><box><size>0.05600 0.03200 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_4">
+        <pose>1.93100 -0.31500 0.12450 0 0 0</pose>
+        <geometry><box><size>0.05600 0.25000 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_5">
+        <pose>1.93100 0.41700 0.12450 0 0 0</pose>
+        <geometry><box><size>0.05600 0.03200 0.25100</size></box></geometry>
+      </collision>
+      <!-- end ATK supports -->
       <visual name="visual">
 	    <geometry>
           <mesh>

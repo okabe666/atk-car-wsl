@@ -34,7 +34,7 @@ def stop_group(proc):
 
 def launch(scene):
     world, x, y, yaw = SCENES[scene]
-    sdf = Path.home() / f'work/install/car_sim/share/car_sim/worlds/{world}.sdf'
+    sdf = Path(os.environ['CAR_WS']) / f'install/car_sim/share/car_sim/worlds/{world}.sdf'
     print(f'Launching {scene}: {sdf}')
     return subprocess.Popen([
         'ros2', 'launch', 'car_sim', 'sim.launch.py', 'use_serial:=true',

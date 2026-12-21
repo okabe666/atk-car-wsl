@@ -34,27 +34,44 @@ class WarehouseMap(unittest.TestCase):
         self.assertEqual(self.grid.shape, (624, 587))
         self.assertEqual(set(np.unique(self.grid)), {0, 205, 254})
         self.assertAlmostEqual(gen.car_height(), 0.21)
-        self.assertEqual(len(self.parts), 20+18)
+        self.assertEqual(len(self.parts), 20+18+46)  # 6 short shelves x 6 feet + 10 long-shelf feet
         self.assertEqual(cell(0, 14.5), (286, 600))
         self.assertEqual(self.grid[0, 0], gen.UNKNOWN)
         self.assertEqual(self.grid[600, 286], gen.FREE)
         for x, y in [(0, -10.45), (-7, 0), (7, 0), (-0.45, 10), (1.02, 11), (0, 15.2)]:
             self.assertEqual(self.grid[cell(x, y)[::-1]], gen.WALL, (x, y))
         self.assertEqual(self.grid[cell(0, 10.45)[::-1]], gen.FREE)
-        candidate = gen.PACKAGE / 'candidate/warehouse_collision.pgm'
-        if candidate.exists():
-            np.testing.assert_array_equal(np.asarray(Image.open(candidate)), self.grid)
+        for pgm in ('candidate/warehouse_collision.pgm', 'config/warehouse_map.pgm'):
+            np.testing.assert_array_equal(np.asarray(Image.open(gen.PACKAGE / pgm)), self.grid)
 
     def test_model_transforms(self):
         for name, _, tri in self.parts:
             if 'GroundB' in name:
                 self.assertAlmostEqual(tri[:, :, 2].max(), 0.03423, places=4)
-            if 'ShelfD' in name or 'ShelfE' in name:
-                # Above the car there is a shelf, but near ground level only three thin supports.
-                row = gen.rasterize(tri, 0.035, 0.244).any(axis=0).astype(int)
-                self.assertEqual((np.diff(row) == 1).sum(), 3, name)
             if 'Lamp' in name:
                 self.assertGreater(tri[:, :, 2].min(), 8)
+
+    def test_shelf_feet_and_gaps(self):
+        for model in self.world.findall('model'):
+            name = model.get('name')
+            if 'Shelf' not in name:
+                continue
+            geometry = [tri for obj, _, tri in self.parts if obj == name]
+            self.assertEqual(len(geometry), 11 if 'ShelfF' in name else 7)
+            self.assertGreaterEqual(geometry[0][:, :, 2].min(), .2499)
+            for tri in geometry[1:]:
+                center = (tri.min(axis=(0, 1)) + tri.max(axis=(0, 1))) / 2
+                self.assertEqual(self.grid[cell(*center[:2])[::-1]], gen.WALL, name)
+            # Former solid collision panels must have open spaces at car height.
+            x, y = gen.pose(model)[:2, 3]
+            self.assertEqual(self.grid[cell(x, y)[::-1]], gen.FREE, name)
+        old = np.asarray(Image.open(gen.PACKAGE / 'candidate/warehouse_before_supports.pgm'))
+        self.assertEqual(old[cell(-5.8, -1.06)[::-1]], gen.WALL)
+        self.assertEqual(self.grid[cell(-5.8, -1.06)[::-1]], gen.FREE)
+        # Long shelf accessible in the longitudinal direction after inflation.
+        blocked = FireSim._inflate(SimpleNamespace(h=gen.H,w=gen.W), self.grid != gen.FREE, 9)
+        self.assertFalse(any(blocked[cell(-5.8, y)[::-1]] for y in np.arange(-8,7,.025)))
+        self.assertTrue(blocked[cell(4.73, -1.15)[::-1]])  # narrow gap, not a wall
 
     def test_six_boxes(self):
         # Independent analytic test at all 150x160 board target coordinates (cm rounding).

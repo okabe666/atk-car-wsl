@@ -16,7 +16,7 @@
       <collision name="collision">
         <geometry>
           <mesh>
-            <uri>file://models/aws_robomaker_warehouse_ShelfF_01/meshes/aws_robomaker_warehouse_ShelfF_01_collision.DAE</uri>
+            <uri>file://models/aws_robomaker_warehouse_ShelfF_01/meshes/aws_robomaker_warehouse_ShelfF_01_upper.DAE</uri>
             <scale>1 1 1</scale>
           </mesh>
         </geometry>
@@ -32,6 +32,48 @@
         </friction>
           </surface>
       </collision>
+      <!-- ATK supports -->
+      <collision name="support_0">
+        <pose>-0.97500 -8.94850 0.12500 0 0 0</pose>
+        <geometry><box><size>0.13800 0.15100 0.25000</size></box></geometry>
+      </collision>
+      <collision name="support_1">
+        <pose>-0.97500 -4.47950 0.12500 0 0 0</pose>
+        <geometry><box><size>0.13800 0.15100 0.25000</size></box></geometry>
+      </collision>
+      <collision name="support_2">
+        <pose>-0.97500 -0.10550 0.12450 0 0 0</pose>
+        <geometry><box><size>0.13800 0.15100 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_3">
+        <pose>-0.97500 4.38650 0.12450 0 0 0</pose>
+        <geometry><box><size>0.13800 0.15100 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_4">
+        <pose>-0.97500 8.94850 0.12450 0 0 0</pose>
+        <geometry><box><size>0.13800 0.15100 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_5">
+        <pose>0.99350 -8.94850 0.12500 0 0 0</pose>
+        <geometry><box><size>0.13100 0.15100 0.25000</size></box></geometry>
+      </collision>
+      <collision name="support_6">
+        <pose>0.99350 -4.47950 0.12500 0 0 0</pose>
+        <geometry><box><size>0.13100 0.15100 0.25000</size></box></geometry>
+      </collision>
+      <collision name="support_7">
+        <pose>0.99350 -0.10550 0.12450 0 0 0</pose>
+        <geometry><box><size>0.13100 0.15100 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_8">
+        <pose>0.99350 4.38650 0.12450 0 0 0</pose>
+        <geometry><box><size>0.13100 0.15100 0.25100</size></box></geometry>
+      </collision>
+      <collision name="support_9">
+        <pose>0.99350 8.94850 0.12450 0 0 0</pose>
+        <geometry><box><size>0.13100 0.15100 0.25100</size></box></geometry>
+      </collision>
+      <!-- end ATK supports -->
       <visual name="visual">
 	    <geometry>
           <mesh>

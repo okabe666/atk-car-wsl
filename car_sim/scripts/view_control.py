@@ -68,6 +68,11 @@ class ViewControl(Node):
         mode = msg.data.strip()
         # The warehouse map is only useful in the global top-down view; a
         # first-person camera clips into shelves and hides the grid/path.
+        if mode == 'overview' and self.scene in ('warehouse', 'fire'):
+            self.mode = 'third'
+            self.applied = None
+            self.apply()
+            return
         if self.scene == 'warehouse' and mode == 'first':
             mode = 'third'
         if mode in ('first', 'third') and mode != self.mode:
@@ -108,8 +113,13 @@ class ViewControl(Node):
                     self.get_logger().warn(
                         'map track failed: %s' % (p.stderr or p.stdout).strip()[:160])
                     return
-                req = ('pose { position { x: 0.0 y: -0.1 z: %.2f } %s }'
-                       % (self.map_height + 0.1, MAP_ORI))
+                # The room spans Y=-10.56..15.28. Keep the same near-vertical
+                # orientation as the other scenes but centre on the map anchor.
+                warehouse = self.scene in ('warehouse', 'fire')
+                height = self.map_height + 0.1
+                camera_y = 2.5 - self.map_height * 0.01053 if warehouse else -0.1
+                req = ('pose { position { x: 0.0 y: %.3f z: %.2f } %s }'
+                       % (camera_y, height, MAP_ORI))
                 p2 = subprocess.run(
                     [GZ, 'service', '-s', '/gui/move_to/pose',
                      '--reqtype', 'gz.msgs.GUICamera',

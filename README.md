@@ -1,5 +1,13 @@
 # ATK-DNF103 小车 · WSL Ubuntu 版
 
+## v1.1-map-sync · 地图同步版
+
+本版将 Gazebo 货架支脚、WSL 导航地图和 STM32 选点统一到同一世界坐标系。[新旧地图对照](car_sim/candidate/comparison.png) · [碰撞地图测试](car_sim/tools/test_collision_map.py) · [板端地图生成器](atk_car_app/tools/gen_board_map.py)。
+
+- 地图标识：`38945f3d1bd97fd0`。旧标签 `wsl-baseline-v1` 使用不同地图，不能只回退电脑端并假设它与当前开发板匹配。
+- 公开仓库可复现地图、板端位图和预览，不含完整控制板固件。安装 NumPy 和 Pillow 后，在仓库根目录运行 `python -I atk_car_app/tools/gen_board_map.py --firmware build/board-preview`，输出 `gen/ui_map.c`、`gen/ui_map.h`、`build/board_map.png`，不访问串口。
+- 实测通过长货架内部穿行及安全室导航。已知限制：部分简化路径会接近或进入安全边界，复杂转角仍可能卡住；到达后速度为零不代表控制模式自动切换为 `stop`。本版本不是无碰撞保证。
+
 ## 首次安装与版本范围
 
 公开基线 `wsl-baseline-v1` 保存 WSL 仿真、旧仓库地图、模型和 Windows 串口桥。需要 Windows Python 3.10+、名为 `Ubuntu-22.04` 的 WSL 2 和 WSLg，使用时接入已烧录兼容固件的 CH340 开发板。**厂商 SDK、STM32 工程、字模、固件镜像、设备备份及现场日志均不在公开仓库中。** `car_sim` 沿用其 `package.xml` 中声明的 Apache-2.0，模型适用 `models/LICENSE`，两者不代表整个项目统一授权。
@@ -11,7 +19,26 @@
 .\car.cmd build
 ```
 
-地图限制：此版本的静态 PGM 不完全符合 Gazebo 碰撞模型，不适合真实车辆部署。`car_sim/README.md` 是早期 ROS 包说明，当前 WSL 入口以本文为准。要单独查看旧版本可执行 `git worktree add --detach ../atk-car-baseline wsl-baseline-v1`，不会覆盖当前文件。
+本分支只控制 Gazebo 仿真车，STM32 是触屏控制器。`car_sim/README.md` 是早期 ROS 包说明，当前 WSL 入口以本文为准。旧版可用 `git worktree add --detach ../atk-car-baseline wsl-baseline-v1` 单独取出。切换版本请先停止当前仿真，再启动另一目录的 `car.cmd`，两个版本共用开发板和端口，不能同时运行。
+
+## 仓库碰撞地图
+
+`car_sim/config/warehouse_map.pgm` 已替换为 `candidate/warehouse_collision.pgm`，用于普通仓库和火灾场景导航。旧 PGM 只保留在 `candidate/warehouse_before.pgm` 用于图像对比。图像行号沿世界 +Y 增大，不能按标准 ROS 地图读取方式直接上下翻转。WSL 工作区独立为 `/home/car/work-collision`。每次启动核对安装 PGM 和源码 PGM 一致，并在 `logs/simulation.log` 输出 SHA-256。`Warehouse map:` 行报告规划窗口实际读取的路径、大小及障碍格数。
+
+当前已烧录控制板和 WSL 使用地图 `38945f3d1bd97fd0`（PGM SHA-256 前 16 位）。启动仓库时 WSL 查询 `#MAP?`，只有收到开发板 `@MAP` 并且版本匹配，日志才会报告“板端与 WSL 地图版本一致”。切换分支或修改 PGM 不会自动更新实板 Flash。旧版 `WSL版` 不能与新固件作为同图版本使用。
+
+- 两端默认 +Y 朝上，安全室在上方。规划窗口“旧板方向”只用于对照旧版，“恢复俯视”回到新版方向。窗口手动移动后，可使用 `重排窗口.cmd` 再次并排。
+- 深蓝为实体、浅灰为墙外或安全边界、白色可选。PC 按 5 cm 网格显示并裁去留白；板端用 150×160 格保守汇总实体，按厘米坐标反算后沿用仓库 9 格安全边界。细支脚在 LCD 上可能略粗，目标坐标不是按屏幕像素直接传递。
+- `shelf_supports.py` 根据视觉网格 0.25 m 以下部分，重新划分 D/E 每架 6 个、F 长架 10 个支脚碰撞体。超高部分保留原碰撞网格上段，箱堆和墙不改。`candidate/warehouse_before_supports.pgm` 是支脚调整前的另一张对照图。模型变更后要同步重建整张碰撞图、板端资源并校验，不能只改屏幕像素。
+
+```powershell
+# 先 build；以下都是只读测试或生成到新目录，不会替换当前地图
+.\car.cmd check python3 -I /project/car_sim/tools/test_collision_map.py
+# 在仓库场景运行时核对在线模型位姿；输出目录须为新路径
+.\car.cmd check python3 -I /project/car_sim/tools/gen_collision_map.py --check-live --out /home/car/map-review-01
+```
+
+不要使用旧的 `gen_warehouse_exit.py` 重新刷白出口。修改模型后先核对新图和通道，再更新候选与配置目录的 PGM。
 
 ## 日常使用
 
@@ -53,10 +80,10 @@ PowerShell 中也可运行：
 ### 运行环境与复建
 
 - 测试环境 Windows Python 3.13，依赖在相邻的 `..\WSL版环境`（pyserial 3.5）。现有 WSL 2 Ubuntu-22.04、WSLg、NAT 回环转发可用。系统默认发行版未更改。
-- 运行依赖存放于该发行版内 `/opt/atk-car/noble`，含 ROS 2 Jazzy、Gazebo Sim 8.15.0、Tk/PIL、colcon 等；整个 `/opt/atk-car` 实测约 2.5 GiB，同一 WSL 内核，非额外 VHD。Linux 工作区 `/home/car/work` 是 chroot 内路径。`car.cmd check ...` 进入相同上下文，不能直接在宿主 22.04 中 `source /opt/ros/jazzy/...`。
+- 运行依赖存放于该发行版内 `/opt/atk-car/noble`，含 ROS 2 Jazzy、Gazebo Sim 8.15.0、Tk/PIL、colcon 等；运行环境与固件编译链均在独立目录中，同一 WSL 内核，非额外 VHD。Linux 工作区 `/home/car/work-collision` 是 chroot 内路径。`car.cmd check ...` 进入相同上下文，不能直接在宿主 22.04 中 `source /opt/ros/jazzy/...`。
 - 重新准备依赖时停掉仿真，运行 `.\car.cmd setup`，然后 `.\car.cmd build`。需要 Windows Python、WSLg 和 Ubuntu 22.04 的 bash、curl、gpg、tar、unshare、chroot、flock，联网下载固定校验的 Ubuntu Base，使用签名的 Ubuntu / ROS apt 源。当前路径按 Windows 盘符映射至 `/mnt/<盘符>/`。不要把安装脚本直接在宿主 shell 中 source。
 - `car_sim` 为 Python 节点包，CMake 只负责安装，不要求 C++ 编译器。两个原脚本的 CRLF 已转 LF。ROS 域 103，发现范围为本机；Gazebo 分区 `atk_car_103`。当前 WSLg 使用 Mesa llvmpipe 软件渲染，显示可用，复杂场景可能比实时慢。
-- 模型来源：[AWS RoboMaker Small Warehouse World](https://github.com/aws-robotics/aws-robomaker-small-warehouse-world/tree/ee0af733315e78432408c3cd98d378ecee5f767c)，许可见 `models/LICENSE`。本地仅对静态 `GroundB_01` 去掉不满足惯性约束的 `<inertial>`，否则 Harmonic 报 `Error Code 19` 并拒绝载入；没有更改碰撞或材质。
+- 模型来源：[AWS RoboMaker Small Warehouse World](https://github.com/aws-robotics/aws-robomaker-small-warehouse-world/tree/ee0af733315e78432408c3cd98d378ecee5f767c)，许可见 `models/LICENSE`。除上述货架支脚外，还对静态 `GroundB_01` 去掉不满足惯性约束的 `<inertial>`，否则 Harmonic 报 `Error Code 19` 并拒绝载入；没有更改碰撞或材质。
 
 ## 验证和排障
 

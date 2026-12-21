@@ -80,32 +80,51 @@ class WarehousePlanner(Node):
 class PlannerWindow:
     def __init__(self, root):
         self.root = root
-        self.root.title('仓库路径规划 - 左键选起点 / 右键选终点')
-        self.root.geometry('650x700+50+30')
-        self.root.resizable(False, False)
-        self.canvas = tk.Canvas(root, width=587, height=624, bg='white',
-                                highlightthickness=0)
-        self.canvas.pack(side='top')
-        bar = tk.Frame(root)
-        bar.pack(side='top', fill='x')
-        tk.Button(bar, text='规划并出发', command=self.plan_and_go).pack(side='left', padx=8, pady=6)
-        tk.Button(bar, text='清除选择', command=self.clear).pack(side='left', pady=6)
-        tk.Button(bar, text='出口终点', command=self.set_exit_goal).pack(side='left', padx=8, pady=6)
-        self.status = tk.Label(bar, text='请选择起点和终点', anchor='w')
-        self.status.pack(side='left', padx=10, fill='x', expand=True)
+        self.root.title('仓库路径规划 · ATK')
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        height = max(510, sh - 150)
+        width = max(420, int(height * 0.58))
+        root.geometry(f'{width}x{height}+{max(0, sw-width-60)}+45')
+        root.minsize(410, 490)
+        root.configure(bg='#f1f5f9')
+        root.option_add('*Font', ('WenQuanYi Zen Hei', 11))
+        self.north_up = True
+        self.viewport = None
+        self.resize_job = None
+        top = tk.Frame(root, bg='#162f44', padx=12, pady=8)
+        top.pack(fill='x')
+        self.heading = tk.Label(top, text='出口朝上  ·  +Y ↑', fg='white', bg='#162f44')
+        self.heading.pack(side='left')
+        self.orientation = tk.Button(top, text='板端方向', command=self.flip_view)
+        self.orientation.pack(side='right', padx=(6, 0))
+        tk.Button(top, text='恢复俯视', command=self.reset_camera).pack(side='right')
+        bottom = tk.Frame(root, bg='#f1f5f9', padx=12, pady=8)
+        bottom.pack(side='bottom', fill='x')
+        self.status = tk.Label(bottom, text='左键选起点，右键选终点', anchor='w',
+                               bg='#f1f5f9', fg='#254764')
+        self.status.pack(fill='x', pady=(0, 6))
+        bar = tk.Frame(bottom, bg='#f1f5f9')
+        bar.pack(fill='x')
+        tk.Button(bar, text='设为出口', command=self.set_exit_goal).pack(side='left')
+        tk.Button(bar, text='清除选择', command=self.clear).pack(side='left', padx=6)
+        tk.Button(bar, text='规划并出发', command=self.plan_and_go, bg='#0b6680',
+                  fg='white', activebackground='#125379', activeforeground='white').pack(side='right')
+        tk.Label(root, text='深蓝：实体  ·  浅灰：安全边界  ·  白色：可选', bg='#f1f5f9',
+                 fg='#415972', pady=4).pack(side='top', fill='x')
+        self.canvas = tk.Canvas(root, width=1, height=1, bg='#e3ebf2', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
 
         self.yaw_origin, self.resolution = -15.5, 0.05
         self.yaw_origin_x = -14.3
         self.map_path = Path(get_package_share_directory('car_sim')) / 'config' / 'warehouse_map.pgm'
         im = Image.open(self.map_path).convert('L')
         self.arr = np.array(im)
+        print(f'Warehouse map: {self.map_path}, size={im.size}, occupied={np.count_nonzero(self.arr == 0)}', flush=True)
         h, w = self.arr.shape
         rgb = np.zeros((h, w, 3), dtype=np.uint8)
-        rgb[self.arr >= 250] = (248, 248, 248)
-        rgb[(self.arr > 0) & (self.arr < 250)] = (190, 190, 190)
-        rgb[self.arr == 0] = (20, 20, 20)
-        self.image = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.canvas.create_image(0, 0, anchor='nw', image=self.image)
+        rgb[self.arr >= 250] = (255, 255, 255)
+        rgb[(self.arr > 0) & (self.arr < 250)] = (227, 235, 242)
+        rgb[self.arr == 0] = (32, 55, 75)
 
         # Free cells, with the unknown/gray area treated as blocked.  Inflate
         # the obstacles by roughly the car half-width plus a safety margin.
@@ -122,6 +141,11 @@ class PlannerWindow:
                 xt = slice(max(0, -dx), w + min(0, -dx))
                 infl[ys, xs] |= blocked[yt, xt]
         self.walkable = ~infl
+        rgb[free & infl] = (210, 222, 230)
+        rows, cols = np.where(free | (self.arr == 0))
+        self.crop = (max(0, cols.min()-7), max(0, rows.min()-7),
+                     min(w, cols.max()+8), min(h, rows.max()+8))
+        self.base_image = Image.fromarray(rgb).crop(self.crop)
         self.start = None
         self.goal = None
         self.path = []
@@ -129,16 +153,80 @@ class PlannerWindow:
         self.markers = []
         self.exit_px = self.to_pixel(0.0, 14.5)
 
+        self.canvas.bind('<Configure>', self.on_resize)
         self.canvas.bind('<Button-1>', self.on_left)
         self.canvas.bind('<Button-3>', self.on_right)
         self.root.protocol('WM_DELETE_WINDOW', self.on_close)
 
         self.node = WarehousePlanner()
         self.node.nav_cb = self.on_board_nav
+        self.camera = self.node.create_publisher(String, '/view_mode', 10)
         self.thread = threading.Thread(target=self._spin, daemon=True)
         self.thread.start()
-        self.draw_markers()
         self.root.after(150, self.update_robot)
+        self.root.after(3200, self.arrange_windows)
+
+    def arrange_windows(self, retries=5):
+        script = Path('/project/wsl_scripts/window_layout.py')
+        if not script.is_file() or not os.environ.get('CAR_WS'):
+            return
+        proc = subprocess.run(['python3', '-I', str(script)], capture_output=True, timeout=3)
+        if proc.returncode and retries:
+            self.root.after(1300, self.arrange_windows, retries-1)
+
+    def reset_camera(self):
+        self.north_up = True
+        self.render_map()
+        self.camera.publish(String(data='overview'))
+        self.status.config(text='已请求 Gazebo 恢复仓库俯视')
+
+    def flip_view(self):
+        self.north_up = not self.north_up
+        self.render_map()
+
+    def on_resize(self, event):
+        if self.resize_job is not None:
+            self.root.after_cancel(self.resize_job)
+        self.resize_job = self.root.after(45, self.render_map)
+
+    def render_map(self):
+        self.resize_job = None
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if min(cw, ch) < 10:
+            return
+        w, h = self.base_image.size
+        scale = min(cw / w, ch / h)
+        iw, ih = max(1, round(w * scale)), max(1, round(h * scale))
+        x, y = (cw - iw) // 2, (ch - ih) // 2
+        self.viewport = x, y, iw / w, ih / h
+        source = self.base_image.transpose(Image.Transpose.FLIP_TOP_BOTTOM) if self.north_up else self.base_image
+        self.image = ImageTk.PhotoImage(source.resize((iw, ih), Image.Resampling.NEAREST))
+        self.canvas.delete('base')
+        self.canvas.create_image(x, y, anchor='nw', image=self.image, tags='base')
+        self.canvas.tag_lower('base')
+        self.heading.config(text='出口朝上  ·  +Y ↑' if self.north_up else '旧板方向  ·  +Y ↓')
+        self.orientation.config(text='旧板方向' if self.north_up else '仿真方向')
+        self.draw_markers()
+        self.draw_robot()
+
+    def screen_point(self, col, row):
+        # Map cell centres, not cell edges, to the scaled image on the canvas.
+        x, y, sx, sy = self.viewport
+        left, top, _, bottom = self.crop
+        i = bottom - 1 - row if self.north_up else row - top
+        return x + (col - left + 0.5) * sx, y + (i + 0.5) * sy
+
+    def clicked_cell(self, event):
+        if self.viewport is None:
+            return None
+        x, y, sx, sy = self.viewport
+        left, top, right, bottom = self.crop
+        col = left + math.floor((event.x + 0.5 - x) / sx)
+        i = math.floor((event.y + 0.5 - y) / sy)
+        row = bottom - 1 - i if self.north_up else top + i
+        if left <= col < right and top <= row < bottom and self.walkable[row, col]:
+            return col, row
+        return None
 
     def _spin(self):
         while rclpy.ok():
@@ -170,22 +258,24 @@ class PlannerWindow:
         return None
 
     def on_left(self, event):
-        p = self.nearest_walkable(event.x, event.y)
+        p = self.clicked_cell(event)
         if p:
+            self.path = []
             self.start = p
             self.status.config(text='起点已设，请右键选择终点')
             self.draw_markers()
         else:
-            self.status.config(text='这里不可通行')
+            self.status.config(text='请选择白色区域，避开障碍和安全边界')
 
     def on_right(self, event):
-        p = self.nearest_walkable(event.x, event.y)
+        p = self.clicked_cell(event)
         if p:
+            self.path = []
             self.goal = p
             self.status.config(text='终点已设，点击“规划并出发”')
             self.draw_markers()
         else:
-            self.status.config(text='这里不可通行')
+            self.status.config(text='请选择白色区域，避开障碍和安全边界')
 
     def clear(self):
         self.start = None
@@ -198,41 +288,45 @@ class PlannerWindow:
         self.status.config(text='请选择起点和终点')
 
     def set_exit_goal(self):
+        self.path = []
         self.goal = self.nearest_walkable(*self.exit_px)
         self.status.config(text='终点已设为出口，点击“规划并出发”')
         self.draw_markers()
 
     def draw_markers(self):
+        if self.viewport is None:
+            return
         for item in self.markers:
             self.canvas.delete(item)
         self.markers = []
         if self.start:
-            x, y = self.start
+            x, y = self.screen_point(*self.start)
             self.markers.append(self.canvas.create_oval(x - 9, y - 9, x + 9, y + 9,
                                                         outline='#008800', width=3, tags='marker'))
         if self.goal:
-            x, y = self.goal
+            x, y = self.screen_point(*self.goal)
             self.markers.append(self.canvas.create_oval(x - 9, y - 9, x + 9, y + 9,
                                                         outline='#cc0000', width=3, tags='marker'))
         # Permanently mark the fire exit at the end of the escape corridor.
-        ex, ey = self.exit_px
+        ex, ey = self.screen_point(*self.exit_px)
         self.markers.append(self.canvas.create_rectangle(ex - 13, ey - 9, ex + 13, ey + 9,
                                                          outline='#00a040', width=2, tags='marker'))
-        self.markers.append(self.canvas.create_text(ex, ey - 16, text='EXIT',
+        self.markers.append(self.canvas.create_text(ex, ey + (17 if self.north_up else -17), text='EXIT',
                                                     fill='#007a30', tags='marker'))
-        if self.start and self.goal and self.path:
-            self.draw_path()
+        self.draw_path()
 
     def draw_path(self):
         if self.path_item:
             self.canvas.delete(self.path_item)
-        if not self.path:
+        if len(self.path) < 2 or self.viewport is None:
             self.path_item = None
             return
         coords = []
         for col, row in self.path:
-            coords.extend((col, row))
+            coords.extend(self.screen_point(col, row))
         self.path_item = self.canvas.create_line(*coords, fill='#1565c0', width=3, tags='path')
+        self.canvas.tag_raise('marker')
+        self.canvas.tag_raise('robot')
 
     def astar(self, start, goal):
         h, w = self.walkable.shape
@@ -341,20 +435,23 @@ class PlannerWindow:
         self.status.config(text='路径已发送，共 %d 个点' % len(world))
 
     def update_robot(self):
-        if not self.node.pose:
-            self.root.after(150, self.update_robot)
+        self.draw_robot()
+        self.root.after(150, self.update_robot)
+
+    def draw_robot(self):
+        if not self.node.pose or self.viewport is None:
             return
         x, y, yaw = self.node.pose
         col, row = self.to_pixel(x, y)
         self.canvas.delete('robot')
         if 0 <= col < self.arr.shape[1] and 0 <= row < self.arr.shape[0]:
+            col, row = self.screen_point(col, row)
             r = 7
             self.canvas.create_oval(col - r, row - r, col + r, row + r,
                                     fill='#1565c0', outline='#0d47a1', tags='robot')
             ex = col + 14 * math.cos(-yaw)
-            ey = row + 14 * math.sin(-yaw)
+            ey = row + 14 * math.sin(-yaw if self.north_up else yaw)
             self.canvas.create_line(col, row, ex, ey, fill='#0d47a1', width=3, tags='robot')
-        self.root.after(150, self.update_robot)
 
     def on_board_nav(self, data):
         self.root.after(0, self._board_nav, data)
@@ -387,6 +484,7 @@ class PlannerWindow:
             if not s:
                 self.status.config(text='小车当前位置不可用')
                 return
+            self.path = []
             self.start = s
             self.goal = g
             self.status.config(text='板端终点已选，正在规划')
@@ -404,6 +502,7 @@ class PlannerWindow:
         if not s or not g:
             self.status.config(text='板端选点不可通行')
             return
+        self.path = []
         self.start = s
         self.goal = g
         self.status.config(text='板端已选点，正在规划')
