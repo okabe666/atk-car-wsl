@@ -11,7 +11,12 @@ export SDF_PATH=$GZ_SIM_RESOURCE_PATH
 export GZ_IP=127.0.0.1
 source /opt/ros/jazzy/setup.bash
 if [[ $1 == stop ]]; then
-    touch "$HOME/stop.request"
+    exec 9>"$HOME/session.lock"
+    if ! flock -n 9; then
+        touch "$HOME/stop.request"
+        flock -w 16 9 || { printf '仍在停止，请查看 simulation.log。\n' >&2; exit 1; }
+    fi
+    rm -f "$HOME/stop.request"
     exit 0
 fi
 if [[ $1 == check ]]; then
@@ -21,6 +26,9 @@ if [[ $1 == check ]]; then
 fi
 exec 9>"$HOME/session.lock"
 flock -n 9 || { printf 'Simulator is already running.\n' >&2; exit 1; }
+# Clear stale requests only after taking ownership, never after the build:
+# a stop received while colcon runs must cancel the forthcoming launch.
+rm -f "$HOME/stop.request" "$HOME/scene.request" "$HOME/scene.new"
 cd "$CAR_WS"
 colcon build --base-paths /project/car_sim --packages-select car_sim --cmake-args -DBUILD_TESTING=OFF
 source install/setup.bash

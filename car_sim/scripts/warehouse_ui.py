@@ -387,8 +387,13 @@ class MapView(tk.Canvas):
 
 
 class Console:
-    def __init__(self, root, send):
+    def __init__(self, root, send, session_send=None):
         self.root, self.send = root, send
+        self.session_send = session_send
+        self.session = dict(phase='connecting', scene='', notice='', epoch=None, locked=False)
+        self.session_at = self.request_at = 0.
+        self.request = None
+        self.lobby = session_send is not None
         self.s = EMPTY.copy()
         self.last_status = 0.
         self.online = False
@@ -413,6 +418,8 @@ class Console:
         root.configure(bg=SOFT)
         root.option_add('*Font', font())
         self.build()
+        if self.session_send:
+            self.build_lobby()
         self.root.bind('<Configure>', self.resize)
         for key, action in [('Return', self.primary), ('KP_Enter', self.primary),
                             ('Escape', self.cancel)]:
@@ -572,6 +579,171 @@ class Console:
                         ('plus', '+', lambda: self.map.magnify(1.25))])
         self.help = self.label(right, 'help', '滚轮缩放\n中键平移\n双击全图', SLATE, 12, justify='center')
         self.help.pack(side='bottom', pady=8)
+
+    def build_lobby(self):
+        # Same window and variables as the live console. No second Tk loop or
+        # hidden controller. Use the scene row for a permanent exit in live mode.
+        row = self.buttons['scene', 'warehouse'].master
+        row.columnconfigure(4, weight=1, uniform='row')
+        self.button(row, 'standby', '退出仿真', self.leave_scene).grid(row=0, column=4, sticky='nsew', padx=1)
+        self.paint('standby', True, 'stop')
+        self.landing = page = tk.Frame(self.root, bg=SOFT)
+        page.place(x=0, y=0, relwidth=1, relheight=1)
+        header = tk.Frame(page, bg=NAVY, padx=16, pady=10)
+        header.pack(fill='x')
+        self.label(header, 'session_phase', color='#72e1cc', size=14, bold=True).pack(side='right')
+        self.label(header, 'brand', 'ATK  /  小车控制台', PAPER, 19, True).pack(side='left')
+        status = tk.Frame(page, bg=PAPER, padx=14, pady=7)
+        status.pack(fill='x')
+        self.label(status, 'session_link', size=15, bold=True, anchor='w').pack(fill='x')
+        self.label(status, 'session_map', color=SLATE, size=13, anchor='w').pack(fill='x', pady=(3, 0))
+        footer = tk.Frame(page, bg=SOFT, padx=12, pady=6)
+        footer.pack(side='bottom', fill='x')
+        self.button(footer, 'abort', '取消启动', self.lobby_action).pack(fill='x')
+        self.label(footer, 'session_notice', color=SLATE, size=13).pack(fill='x', pady=(5, 0))
+        panel = tk.Frame(page, bg=PAPER, padx=8, pady=6)
+        panel.pack(side='bottom', fill='x', padx=12)
+        self.label(panel, 'policy', '火灾巡检策略  /  启动后自动巡检、定时起火', ORANGE, 13, True).pack(anchor='w')
+        self.policy_choices = choices = tk.Frame(panel, bg=PAPER)
+        choices.pack(fill='x', pady=(4, 0))
+        for value, text in STRATEGIES.items():
+            tk.Radiobutton(choices, text=text, variable=self.fields['strategy'], value=value,
+                           font=font(13), fg=INK, bg=PAPER, activebackground=SOFT,
+                           highlightthickness=0, bd=0, takefocus=0).pack(side='left', expand=True)
+        tk.Entry(choices, textvariable=self.fields['budget'], width=5, justify='center', bg=SOFT,
+                 relief='flat', highlightthickness=1, highlightbackground=FIELD).pack(side='left')
+        self.label(choices, 'seconds', '秒', size=13).pack(side='left', padx=3)
+        self.label(page, 'choose', '选择场景', INK, 17, True).pack(anchor='w', padx=15, pady=(9, 2))
+        cards = tk.Frame(page, bg=SOFT)
+        cards.pack(fill='both', expand=True, padx=9, pady=(0, 6))
+        for i in range(2):
+            cards.columnconfigure(i, weight=1, uniform='card')
+            cards.rowconfigure(i, weight=1, uniform='card')
+        descriptions = {'warehouse': '地图选点 · 规划路线', 'race': '弯道竞速 · 终点停车',
+                        'oval': '环形跑圈 · 体感驾驶', 'fire': '启动巡检 · 自动发车'}
+        for i, (scene, name) in enumerate(SCENES.items()):
+            card = self.button(cards, ('launch', scene), name+'\n'+descriptions[scene],
+                               lambda s=scene: self.launch_scene(s))
+            card.grid(row=i//2, column=i%2, sticky='nsew', padx=4, pady=4)
+
+    def launch_scene(self, scene):
+        if not self.can_launch():
+            return
+        data = dict(action='launch', value=scene, epoch=self.session['epoch'])
+        if scene == 'fire':
+            try:
+                data['config'] = self.config()
+            except ValueError as exc:
+                self.message(str(exc))
+                return
+        self.request, self.request_at = 'launch', time.monotonic()
+        self.until = 0
+        self.session_send(data)
+        self.refresh()
+
+    def leave_scene(self):
+        if not self.session_send or self.request == 'standby':
+            return
+        self.request, self.request_at = 'standby', time.monotonic()
+        self.session_send(dict(action='standby', epoch=self.session['epoch']))
+        self.send(dict(action='stop'))
+        self.show_lobby()
+        self.refresh()
+
+    def lobby_action(self):
+        if self.session['phase'] == 'standby' and self.session['locked']:
+            if self.confirm != 'unlock' or time.monotonic() >= self.until:
+                self.confirm = 'unlock'
+                self.message('确认安全后，3 秒内再点一次解锁', 3)
+                return
+            self.confirm, self.until = None, 0
+            self.session_send(dict(action='unlock', epoch=self.session['epoch']))
+        else:
+            self.leave_scene()
+
+    def show_lobby(self):
+        self.lobby = True
+        self.cancel_layout()
+        self.clear_mode()
+        self.close_result()
+        self.expected = self.last_result = None
+        self.online, self.last_status, self.until = False, 0., 0.
+        self.s = EMPTY.copy()
+        self.hold.clear()
+        if self.expanded:
+            self.expanded = False
+            self.settings.pack_forget()
+        self.map.update_state(self.s, [], None)
+        self.map.reset()
+        self.landing.place(x=0, y=0, relwidth=1, relheight=1)
+        self.landing.lift()
+        self.root.focus_set()
+
+    def session_status(self, data):
+        phase = data.get('phase')
+        if (phase not in ('standby', 'confirming', 'starting', 'running', 'stopping')
+                or not isinstance(data.get('epoch'), int) or data.get('map') not in ('match', 'unknown', 'mismatch')
+                or not all(isinstance(data.get(k), str) for k in ('scene', 'port', 'notice'))
+                or not all(isinstance(data.get(k), bool) for k in ('locked', 'board', 'proxy'))):
+            return
+        changed = data['epoch'] != self.session['epoch']
+        self.session, self.session_at = data, time.monotonic()
+        if changed or (self.request == 'launch' and phase != 'standby'):
+            self.request = None
+        if phase != 'running' and not self.lobby:
+            self.show_lobby()
+        if phase == 'running' and self.lobby and not self.request:
+            self.lobby = False
+            self.landing.place_forget()
+            self.root.focus_set()
+            self.refresh()
+        elif self.lobby:
+            self.refresh_lobby()
+
+    def can_launch(self):
+        s = self.session
+        return (self.lobby and s['phase'] == 'standby' and not s['locked'] and not self.request
+                and (s['port'] == 'NONE' or s['proxy']) and time.monotonic()-self.session_at < 2)
+
+    def refresh_lobby(self):
+        s = self.session
+        phase = s['phase']
+        name = SCENES.get(s['scene'], '')
+        pc = s.get('port') == 'NONE'
+        lost = self.session_at and time.monotonic()-self.session_at >= 2
+        if lost or phase == 'connecting':
+            link, detail = '正在连接会话管理器', '连接后可选择场景'
+        elif pc:
+            link, detail = 'PC 模式  ·  未使用实板', '串口未打开，使用电脑控制仿真车'
+        else:
+            link = f"{s['port']}  ·  CH340  /  " + ('DRILL2 握手通过' if s['board'] else '等待 DRILL2 握手')
+            detail = {'unknown': '等待实板地图版本', 'match': '实板与本机地图一致',
+                      'mismatch': '地图版本不符，无法启动'}[s['map']]
+            detail += '  ·  ' + ('场景需由实板确认' if s['proxy'] else '请检查连接或用 --pc 重启')
+        title = {'standby': '待机', 'confirming': '实板确认中', 'starting': '启动中',
+                 'running': '运行中', 'stopping': '退出中', 'connecting': '连接中'}[phase]
+        notice = s['notice'] or '选择场景后才会打开 Gazebo'
+        if phase == 'standby' and s['locked']:
+            title, notice = '紧停锁定', '解锁不会自动恢复任务'
+        if self.request:
+            notice = '已请求退出，正在停车…' if self.request == 'standby' else '正在提交启动请求…'
+        if self.until:
+            notice = self.feedback
+        self.labels['session_phase'].configure(text='连接中断' if lost else title)
+        self.labels['session_link'].configure(text=link, fg=TEAL if (pc or s.get('proxy')) and not lost else ORANGE)
+        self.labels['session_map'].configure(text=detail)
+        self.labels['choose'].configure(text=f'{name}  /  {title}' if name else '选择场景')
+        self.labels['session_notice'].configure(text=notice, fg=ORANGE if self.until or s['notice'] else SLATE)
+        for scene in SCENES:
+            self.paint(('launch', scene), self.can_launch(), 'orange' if scene == 'fire' else 'blue')
+        for widget in self.policy_choices.winfo_children():
+            if isinstance(widget, (tk.Radiobutton, tk.Entry)):
+                widget.configure(state='normal' if phase == 'standby' and not self.request else 'disabled')
+        unlock = phase == 'standby' and s['locked']
+        cancel = phase in ('starting', 'confirming') or self.request == 'launch'
+        text = ('确认解锁' if self.confirm == 'unlock' else '解除紧停') if unlock else '取消启动' if cancel else (
+            '正在退出仿真' if phase == 'stopping' or self.request == 'standby' else '未启动仿真')
+        self.paint('abort', (unlock or cancel) and self.request != 'standby', 'stop', text)
 
     def build_settings(self):
         panel = self.settings
@@ -811,7 +983,7 @@ class Console:
         state = s['state']
         if action in ('emergency', 'stop'):
             return True
-        if not self.online or action in self.hold:
+        if self.lobby or not self.online or action in self.hold:
             return False
         if action == 'mute':
             return True
@@ -930,6 +1102,8 @@ class Console:
         self.refresh()
 
     def receive(self, status):
+        if self.lobby:
+            return  # Never revive a dead scene with a queued status frame.
         old, self.s = self.s, {**EMPTY, **status}
         s = self.s
         was_ready = self.online and old['sim'] and old['state'] != 'switching'
@@ -969,6 +1143,15 @@ class Console:
 
     def tick(self):
         now = time.monotonic()
+        if self.lobby:
+            if self.request and now-self.request_at > 3 and now-self.session_at < 2:
+                self.request = None
+                self.message('请求未确认，请核对状态后重试')
+            if self.until and now >= self.until:
+                self.until, self.confirm = 0, None
+            self.refresh_lobby()
+            self.root.after(120, self.tick)
+            return
         was_online = self.online
         self.online = self.last_status > 0 and now-self.last_status < 2
         expired = [k for k, expiry in self.hold.items() if now >= expiry]
@@ -1057,6 +1240,9 @@ class Console:
             b.configure(text=text)
 
     def refresh(self):
+        if self.lobby:
+            self.refresh_lobby()
+            return
         s = self.s
         ready = self.online
         for key, ok, text in [('sim', s['sim'], '仿真在线' if s['sim'] else '仿真离线'),
@@ -1066,7 +1252,7 @@ class Console:
             self.labels[key].configure(text='● '+text if ready else {'sim': '仿真 —', 'board': '实板 —', 'map': '地图 —'}[key],
                                        fg=('#74e1bc' if ok else '#ffbc89') if ready else '#adbfcd')
         for key in self.buttons:
-            if isinstance(key, tuple):
+            if isinstance(key, tuple) and key[0] != 'launch':
                 name, value = key
                 current = ready and value == s[name]
                 danger = key == ('scene', 'fire')
@@ -1282,6 +1468,11 @@ class Console:
                       ('覆盖率', f"{math.floor(data['coverage']*10)/10:.1f}%"), ('实际进入危险区', '是' if data['actual_danger'] else '否')]
             if 'peak_speed' in data:
                 items.append(('峰值速度', f"{data['peak_speed']:.2f} m/s"))
+            for key, label, unit in [('scout_length', '侦察行程', ' m'), ('repeat_pct', '复行估计', '%'),
+                                     ('tail_length', '99% 后行程', ' m'), ('max_plan_ms', '最慢选路', ' ms')]:
+                if key in data:
+                    value = data[key]
+                    items.append((label, '未达到' if value is None else f'{value:.1f}{unit}'))
             items += [(name, f"{data[key+'_area']:.2f} m²") for key, name in (
                 ('covered', '已观测'), ('unknown', '未知'), ('danger', '危险'),
                 ('warning', '警戒'), ('stale', '过期'))]
@@ -1289,11 +1480,12 @@ class Console:
             grid.columnconfigure(i % 2, weight=1, uniform='stat')
             tk.Label(grid, text=f'{label}  {value}', font=font(13), bg=SOFT, fg=INK,
                      pady=0).grid(row=i//2, column=i%2, padx=2, pady=1, sticky='ew')
-        for i, (x, y, r) in enumerate(data['fires'], 1):
-            tk.Label(win, text=f'火点 {i}    ({x:.2f}, {y:.2f}) m    半径 {r:g} m',
-                     font=font(13), bg=PAPER, fg=ORANGE).pack()
+        if data['fires']:
+            points = [f'{i}·({x:.2f},{y:.2f})/R{r:g}' for i, (x, y, r) in enumerate(data['fires'], 1)]
+            tk.Label(win, text='火点 / m    '+'    '.join(points), wraplength=372,
+                     font=font(12), bg=PAPER, fg=ORANGE, pady=0).pack()
         actions = tk.Frame(win, bg=PAPER)
-        actions.pack(fill='x', padx=12, pady=10)
+        actions.pack(fill='x', padx=12, pady=6)
         for text, fn, bg in [('关闭', self.dismiss, SLATE), ('再演一次', self.retry, BLUE)]:
             b = tk.Button(actions, text=text, command=fn, fg=PAPER, bg=bg, relief='flat',
                           font=font(14, True), takefocus=0, pady=4)
@@ -1332,7 +1524,25 @@ def main():
     try:
         root = tk.Tk()
         pub = node.create_publisher(String, '/drill/command', 10)
-        ui = Console(root, lambda payload: pub.publish(String(data=json.dumps(payload, allow_nan=False))))
+        session_send = None
+        if os.environ.get('ATK_SESSION') == '1':
+            session_pub = node.create_publisher(String, '/drill/session_command', 10)
+
+            def session_send(payload):
+                session_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
+
+        ui = Console(root, lambda payload: pub.publish(String(data=json.dumps(payload, allow_nan=False))),
+                     session_send)
+        if session_send:
+            def session(msg):
+                try:
+                    data = json.loads(msg.data)
+                except ValueError:
+                    return
+                if isinstance(data, dict):
+                    ui.session_status(data)
+
+            node.create_subscription(String, '/drill/session', session, 1)
 
         def status(msg):
             try:

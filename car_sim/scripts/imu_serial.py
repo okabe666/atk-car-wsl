@@ -83,6 +83,15 @@ class ImuSerial(Node):
             if target is self.outbox:
                 self.get_logger().warn('板端发送队列已满')
 
+    def discard_pending(self):
+        """Drop the previous controller's frames when returning to standby."""
+        for pending in (self.outbox, self.map_rows):
+            while True:
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    break
+
     def on_board_tap(self, msg):
         if 0 <= msg.x < 320 and 0 <= msg.y < 480:
             self.enqueue(String(data=f'#TAP {int(msg.x)} {int(msg.y)}'))
@@ -99,7 +108,10 @@ class ImuSerial(Node):
                         now = time.monotonic()
                         pending = self.map_rows if self.outbox.empty() else self.outbox
                         if now-last_write >= 0.065 and not pending.empty():
-                            stamp, line = pending.get_nowait()
+                            try:
+                                stamp, line = pending.get_nowait()
+                            except queue.Empty:  # Session ended between empty() and get_nowait().
+                                continue
                             if now-stamp < 1.8:
                                 ser.write((line+'\n').encode('ascii'))
                                 last_write = now

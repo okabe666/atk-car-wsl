@@ -25,21 +25,33 @@ def command(action, *args):
                   os.environ.get('BOARD_SERIAL_PORT', 'NONE'), *args]
 
 
-def board_port():
-    from serial.tools import list_ports
-    ports = [p.device for p in list_ports.comports() if (p.vid, p.pid) == (0x1a86, 0x7523)]
-    choice = os.environ.get('BOARD_SERIAL_PORT', '').upper()
-    if choice and choice in ports:
-        return choice
-    if not choice and len(ports) == 1:
+def select_port(devices, choice='', optional=False):
+    ports = [p.device.upper() for p in devices if (p.vid, p.pid) == (0x1a86, 0x7523)]
+    if choice:
+        if choice.upper() in ports:
+            return choice.upper()
+    elif 'COM12' in ports:
+        return 'COM12'
+    elif len(ports) == 1:
         return ports[0]
-    raise SystemExit(f'CH340 ports: {ports}. Set BOARD_SERIAL_PORT to the correct COM port.')
+    elif not ports and optional:
+        return 'NONE'
+    raise SystemExit(f'CH340 (1A86:7523): {ports}. 请指定正确的 BOARD_SERIAL_PORT，或使用 --pc。')
+
+
+def board_port(optional=False):
+    from serial.tools import list_ports
+    return select_port(list_ports.comports(), os.environ.get('BOARD_SERIAL_PORT', ''), optional)
 
 
 def run(scene, simulation_only=False):
-    port = 'NONE' if simulation_only else board_port()
+    port = 'NONE' if simulation_only else board_port(optional=scene == 'console')
     os.environ['BOARD_SERIAL_PORT'] = port
-    print(f'{scene} | {port} @ 115200 | Ubuntu-22.04 | Ctrl+C to stop', flush=True)
+    if port == 'NONE':
+        mode = ('指定离线' if simulation_only else '未检测到 CH340') + ' · PC 模式（不打开串口）'
+    else:
+        mode = f'CH340 {port} @ 115200 · 等待 DRILL2 和地图核验'
+    print(f'{scene} | {mode} | Ubuntu-22.04 | Ctrl+C to stop', flush=True)
     logs = ROOT / 'logs'
     logs.mkdir(exist_ok=True)
     client = ROOT / 'atk_car_app' / 'tools' / 'board_tcp_client.py'
@@ -57,8 +69,20 @@ def run(scene, simulation_only=False):
             sim = subprocess.Popen(command(scene), stdout=log, stderr=subprocess.STDOUT)
         link = None
         try:
-            if not simulation_only:
-                link = subprocess.Popen([str(PY), '-I', '-u', str(client)], env=env)
+            if port != 'NONE':
+                # Do not open the COM port until *this* WSL session has both the
+                # global lock and its listening socket (another worktree may own it).
+                with logfile.open('rb') as output:
+                    deadline = time.monotonic() + 120
+                    pending = b''
+                    while sim.poll() is None:
+                        pending = (pending + output.read())[-4096:]
+                        if f'listening on 127.0.0.1:{PORT}\n'.encode() in pending:
+                            link = subprocess.Popen([str(PY), '-I', '-u', str(client)], env=env)
+                            break
+                        if time.monotonic() > deadline:
+                            raise SystemExit('WSL startup timed out. See logs/simulation.log')
+                        time.sleep(.15)
             while sim.poll() is None and (link is None or link.poll() is None):
                 time.sleep(0.3)
             if sim.poll() is None:
@@ -71,31 +95,36 @@ def run(scene, simulation_only=False):
         except KeyboardInterrupt:
             print('Stopping simulator ...')
         finally:
-            if sim.poll() is None:
-                subprocess.run(command('stop'), timeout=15, check=True)
-                sim.wait(timeout=30)
-            if link is not None and link.poll() is None:
-                link.terminate()
-                link.wait(timeout=5)
+            try:
+                if sim.poll() is None:
+                    subprocess.run(command('stop'), timeout=20, check=True)
+                    sim.wait(timeout=30)
+            finally:
+                if link is not None and link.poll() is None:
+                    link.terminate()
+                    link.wait(timeout=5)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', nargs='?', default='warehouse',
-                        choices=['setup', 'build', 'check', 'stop', 'pc', 'warehouse', 'fire', 'race', 'oval'])
+                        choices=['setup', 'build', 'check', 'stop', 'console', 'pc', 'warehouse', 'fire', 'race', 'oval'])
     parser.add_argument('args', nargs=argparse.REMAINDER)
     opts = parser.parse_args()
+    if opts.args and opts.action != 'check' and not (opts.action == 'console' and opts.args == ['--pc']):
+        parser.error('Only console accepts --pc')
     if opts.action == 'setup':
         if not PY.exists():
             subprocess.run([sys.executable, '-I', '-m', 'venv', str(PY.parents[1])], check=True)
         subprocess.run([str(PY), '-I', '-m', 'pip', 'install', 'pyserial==3.5'], check=True)
     if opts.action in ['setup', 'build', 'check', 'stop']:
         return subprocess.call(command(opts.action, *opts.args))
-    if not PY.exists():
+    pc_only = opts.action == 'pc' or opts.args == ['--pc']
+    if not pc_only and not PY.exists():
         raise SystemExit('Run car.cmd setup first')
-    if Path(sys.executable).absolute() != PY:
-        return subprocess.call([str(PY), '-I', '-X', 'utf8', __file__, opts.action])
-    run('warehouse' if opts.action == 'pc' else opts.action, opts.action == 'pc')
+    if not pc_only and Path(sys.executable).absolute() != PY:
+        return subprocess.call([str(PY), '-I', '-X', 'utf8', __file__, opts.action, *opts.args])
+    run('warehouse' if opts.action == 'pc' else opts.action, pc_only)
 
 
 if __name__ == '__main__':

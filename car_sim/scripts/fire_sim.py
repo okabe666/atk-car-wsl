@@ -576,10 +576,18 @@ class Controller(Node):
             self.station_arrived()
             return
         if self.state == 'scouting':
+            # Never interpolate through a bend. Omit the dwell only if the
+            # incoming leg already supplied the full observation window.
+            need_view = self.response.scout.has_gain(self.goal)
             self.clear_route()
             self.retries = 0
-            self.dwell_until = now() + .75
-            self.say('侦察到点 · 停稳确认视野')
+            if need_view:
+                self.dwell_until = now() + .75
+                self.say('侦察到点 · 停稳确认视野')
+            else:
+                self.response.stops += 1  # reached and stopped, only the wait was saved
+                self.response.metrics.skipped += 1
+                self.plan_incident()
             return
         if self.fires:
             if self.state != 'escaping' or self.goal != EXIT or math.dist(self.pose[:2],EXIT) > .15:
@@ -884,8 +892,14 @@ class Controller(Node):
         self.clear_route()
         self.transition('planning', '核验撤离通道并选择补盲位置')
         r.retreat = '正在核验退路'
-        self.schedule('scout', r.scout.choose, self.pose[:2], tuple(self.fires),
+        self.schedule('scout', self.timed_choice, r.scout, self.pose[:2], tuple(self.fires),
                       r.scout.snapshot(), r.forecast(self.fires))
+
+    @staticmethod
+    def timed_choice(scout, *args):
+        start, cpu = time.perf_counter(), time.thread_time()
+        choice = scout.choose(*args)
+        return choice, 1000*(time.perf_counter()-start), 1000*(time.thread_time()-cpu)
 
     def accept_scout(self, choice):
         if self.locked or not self.live or self.state != 'planning':
@@ -943,7 +957,19 @@ class Controller(Node):
             return
         if self.last_pose > r.last_sample:
             r.scout.sample(self.pose[:2], self.last_pose)
+            r.metrics.sample(self.pose, r.scout.summary(self.fires)['coverage'], t)
             r.last_sample = self.last_pose
+        # A moving view can finish a target well before the predicted stop.
+        # Cancel (never splice) a redundant leg only at low speed, where the
+        # subsequent planner handoff can safely absorb braking displacement.
+        if (self.state == 'scouting' and self.goal and not self.job and not self.pending
+                and t >= r.metrics.check_gain_at and self.remaining > .65
+                and self.actual_speed < .55 and abs(self.velocity[0]) < .55):
+            r.metrics.check_gain_at = t + .6
+            if not r.scout.has_gain(self.goal):
+                r.metrics.redirects += 1
+                self.plan_incident()
+                return
         if self.dwell_until and t >= self.dwell_until and not self.job:
             self.dwell_until = None
             reason = r.observe_stop(self.fires)
@@ -999,6 +1025,7 @@ class Controller(Node):
         r.retreat = '已抵达安全室' if success else '撤离未完成'
         r.last_display = -100.
         self.result = dict(**self.observer.assessment(), **r.scout.summary(self.fires),
+                           **r.metrics.summary(r.escape_at or now()),
                            strategy=r.strategy, budget=self.cfg['budget'], scout_time=scout_time,
                            escape_time=max(0.,round(self.elapsed-scout_time,1)),
                            peak_speed=round(self.peak_speed,3), scout_stops=r.stops,
@@ -1075,7 +1102,10 @@ class Controller(Node):
                     self.scene_config = self.cfg
                 return
             if kind == 'scout':
-                self.accept_scout(value)
+                choice, duration_ms, cpu_ms = value
+                self.get_logger().info(f'侦察选路 {duration_ms:.1f} ms · CPU {cpu_ms:.1f} ms')
+                self.response.metrics.plan_ms.append(duration_ms)
+                self.accept_scout(choice)
                 return
             if not value or len(value)<2:
                 self.clear_route()

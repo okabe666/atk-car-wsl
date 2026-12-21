@@ -98,6 +98,41 @@ class ScoutTests(unittest.TestCase):
         self.assertIsNone(route)
         self.assertTrue(self.grid.path_clear(retreat, fires))
 
+    def test_gain_is_read_only_and_counts_one_cell(self):
+        s = Scout(self.patrol)
+        old = s.snapshot()
+        self.assertFalse(s.has_gain(None))
+        self.assertTrue(s.has_gain(HOME))
+        one = np.ones_like(old)
+        one[s._visible(HOME, .08)[0]] = False
+        self.assertTrue(s.has_gain(HOME, one))
+        self.assertFalse(s.snapshot().any())
+        s.sample(HOME, 0.)
+        s.sample(HOME, .3)
+        self.assertFalse(s.has_gain(HOME))
+        self.assertTrue(s.has_gain(HOME, old))
+
+    def test_forecast_isolates_routes_and_predictions(self):
+        s = Scout(self.patrol)
+        start = (.45, 2.)
+        s.sample(start, 0.)
+        s.sample(start, .3)
+        snap = s.snapshot()
+        current = ((.8, 5., 1.2),)
+        first, retreat, reason = s.choose(start, current, snap, current)
+        self.assertTrue(first, reason)
+        before = s._roads
+        changed = current + ((*first[-1], .6),)
+        route, retreat, reason = s.choose(start, changed, snap, changed)
+        self.assertTrue(route, reason)
+        self.assertIsNot(before, s._roads)
+        self.assertNotEqual(route[-1], first[-1])
+        self.assertTrue(self.grid.path_clear(route, changed))
+        self.assertTrue(self.grid.path_clear(retreat, changed))
+        self.assertTrue(s.has_gain(route[-1], snap))
+        np.testing.assert_array_equal(s.snapshot(), snap)
+        self.assertFalse(s._used)
+
     def test_occlusion(self):
         s = Scout(self.patrol)
         g = self.grid

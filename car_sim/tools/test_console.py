@@ -55,6 +55,8 @@ class ConsoleTest(unittest.TestCase):
             last.pack_configure(expand=last.pack_info()['expand'])
         if parent.grid_slaves():
             parent.grid_slaves()[0].grid_configure(sticky='nsew')
+        for child in parent.place_slaves():
+            child.place_configure(relwidth=child.place_info()['relwidth'])
         self.root.update_idletasks()
         for child in children:
             if child.winfo_children():
@@ -544,6 +546,7 @@ class ConsoleTest(unittest.TestCase):
             report = dict(data, strategy='timed', coverage=72.4, covered_area=100, unknown_area=38,
                           danger_area=4, warning_area=7, stale_area=2, scout_time=14, escape_time=6,
                           scout_reason='已到侦察时限', peak_speed=.53, total_fires=3, missed_fires=1,
+                          scout_length=78.6, repeat_pct=21.4, tail_length=None, max_plan_ms=147.5,
                           fires=[[2, 3, 1.2], [1, 4, 1.2]], actual_danger=True)
             self.status(result=report, state='safe')
             win = self.app.result_window
@@ -552,8 +555,78 @@ class ConsoleTest(unittest.TestCase):
             labels = [w for w in win.winfo_children() if isinstance(w, tk.Label)]
             labels += [w for frame in win.winfo_children() for w in frame.winfo_children() if isinstance(w, tk.Label)]
             text = '\n'.join(label['text'] for label in labels)
-            for expected in ('限时侦察', '已到侦察时限', '72.4%', '漏报  1 处', '实际进入危险区  是', '0.53 m/s'):
+            for expected in ('限时侦察', '已到侦察时限', '72.4%', '漏报  1 处', '实际进入危险区  是', '0.53 m/s',
+                             '侦察行程  78.6 m', '复行估计  21.4%', '99% 后行程  未达到', '最慢选路  147.5 ms'):
                 self.assertIn(expected, text)
+            self.status(result=dict(report, tail_length=1.6, missed_fires=0,
+                                    fires=report['fires']+[[-6.1, -8.4, 1.2]]), state='safe')
+            win = self.app.result_window
+            self.assertLessEqual(win.winfo_reqheight(), 430)
+            self.assertLessEqual(win.winfo_reqwidth(), 400)
+
+    def test_lobby(self):
+        launches = []
+        self.panel.place_forget()
+        self.panel = HiddenPanel(self.root)
+        self.app = ui['Console'](self.panel, self.out.append, launches.append)
+        self.map = self.app.map
+        app = self.app
+        self.resize(410, 470)
+        self.assertTrue(app.lobby)
+        self.press(('launch', 'race'))
+        self.assertFalse(launches)
+        session = dict(phase='standby', epoch=1, port='COM12', board=True, map='match',
+                       proxy=False, scene='', notice='', locked=False)
+        app.session_status(session)
+        self.press(('launch', 'fire'))
+        self.assertFalse(launches)
+        app.session_status(dict(session, proxy=True, locked=True))
+        self.press(('launch', 'fire'))
+        self.assertFalse(launches)
+        self.press('abort')
+        self.press('abort')
+        self.assertEqual(launches.pop(), dict(action='unlock', epoch=1))
+        app.session_status(dict(session, port='NONE'))
+        self.assertIn('PC 模式', app.labels['session_link']['text'])
+        app.fields['budget'].set('0')
+        self.press(('launch', 'fire'))
+        self.assertFalse(launches)
+        app.fields['budget'].set('90')
+        app.fields['strategy'].set('timed')
+        for epoch, scene in enumerate(ui['SCENES'], 2):
+            session.update(epoch=epoch, proxy=True)
+            app.session_status(session)
+            self.resize(410 if epoch%2 else 583, 470 if epoch%2 else 954)
+            button = app.buttons['launch', scene]
+            self.assertGreater(button.winfo_height(), 44)
+            self.assertGreater(button.winfo_width(), 150)
+            self.press(('launch', scene))
+            self.press(('launch', 'oval'))
+            app.primary()
+            request = dict(action='launch', value=scene, epoch=epoch)
+            if scene == 'fire':
+                request['config'] = app.config()
+                self.assertEqual(request['config']['strategy'], 'timed')
+                self.assertEqual(request['config']['budget'], 90)
+            self.assertEqual(launches, [request])
+            launches.clear()
+            app.session_status(dict(session, phase='starting', scene=scene))
+            self.status(scene=scene)
+            self.assertFalse(app.online)
+            app.session_status(dict(session, phase='running', scene=scene))
+            self.status(scene=scene, trail=[[0, 0], [1, 1]])
+            self.assertFalse(app.lobby)
+            self.assertTrue(app.online)
+            self.assertGreater(app.buttons['standby'].winfo_width(), 57)
+            self.press('standby')
+            self.assertEqual(launches.pop(), dict(action='standby', epoch=epoch))
+            self.status(scene=scene)
+            self.assertFalse(app.online)
+            self.assertFalse(app.s['trail'])
+            self.assertTrue(app.lobby)
+            self.assertIsNone(app.layout_job)
+            self.assertEqual(self.out.pop(), dict(action='stop'))
+            self.assertFalse(self.out)
 
 
 if __name__ == '__main__':

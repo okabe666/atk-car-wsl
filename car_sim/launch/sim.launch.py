@@ -2,7 +2,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, Shutdown
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -35,7 +35,7 @@ def generate_launch_description():
             os.path.join(
                 get_package_share_directory('ros_gz_sim'),
                 'launch', 'gz_sim.launch.py')),
-        launch_arguments={'gz_args': gz_args}.items())
+        launch_arguments={'gz_args': gz_args, 'on_exit_shutdown': 'true'}.items())
 
     robot_state_publisher = Node(
         package='robot_state_publisher',
@@ -118,13 +118,16 @@ def generate_launch_description():
 
     controller = Node(
         package='car_sim', executable='fire_sim.py',
-        parameters=[{'scene': scene, 'use_serial': use_serial}], output='screen')
+        parameters=[{'scene': scene, 'use_serial': use_serial}], output='screen',
+        on_exit=Shutdown(reason='Drill controller exited'))
     warehouse_ui = Node(
         package='car_sim', executable='warehouse_ui.py',
         condition=UnlessCondition(LaunchConfiguration('external_console')), output='screen')
 
     return LaunchDescription([
         DeclareLaunchArgument('external_console', default_value='false'),
+        DeclareLaunchArgument('external_serial', default_value='false',
+                              description='由常驻控制台会话独占串口；仍使用真机控制逻辑'),
         DeclareLaunchArgument(
             'gz_args',
             default_value=default_gz_args,
@@ -155,7 +158,7 @@ def generate_launch_description():
         spawn,
         bridge,
         imu_sim,
-        imu_serial,
+        GroupAction(actions=[imu_serial], condition=UnlessCondition(LaunchConfiguration('external_serial'))),
         imu_control,
         auto_lap,
         cmd_mux,

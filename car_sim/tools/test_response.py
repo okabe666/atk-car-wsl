@@ -20,7 +20,7 @@ from fire_sim import Controller, Bool, String
 from imu_serial import ImuSerial
 from observation import Observer
 from patrol import Patrol
-from response import Response, BoardCoverage, encode_layer
+from response import Response, BoardCoverage, SurveyMetrics, encode_layer
 from route_grid import RouteGrid
 from scout import Scout
 
@@ -33,6 +33,23 @@ class ResponseTests(unittest.TestCase):
 
     def setUp(self):
         self.r = Response(Scout(self.patrol),settings({}),10.)
+
+    def test_passage_statistics(self):
+        m = SurveyMetrics()
+        self.assertIsNone(m.summary(0.)['tail_length'])
+        for n in range(21):
+            m.sample((n*.1, .1), 90., n)
+        self.assertEqual(m.summary(20.)['repeat_pct'], 0.)
+        for n in range(21,31):
+            m.sample((2., .1), 99., n)
+        self.assertEqual(m.summary(30.)['scout_length'], 2.)
+        for n in range(1,21):
+            m.sample((2.-n*.1, .1), 99., 30+n)
+        m.plan_ms.extend([70., 90.])
+        stats = m.summary(50.)
+        self.assertTrue(25. < stats['repeat_pct'] <= 50.)
+        self.assertEqual((stats['tail_length'],stats['tail_seconds']), (2.,29.))
+        self.assertEqual((stats['mean_plan_ms'],stats['max_plan_ms']), (80.,90.))
 
     def test_strategies(self):
         self.assertEqual(self.r.phase,'scout')
@@ -153,9 +170,29 @@ class ResponseTests(unittest.TestCase):
         c.switch_to_exit.assert_called_once()
         self.assertFalse(np.any(self.r.scout.layer([])==4))
 
+    def test_fully_seen_stop_skips_dwell_not_alarm(self):
+        c = Mock(spec=Controller)
+        c.response=self.r
+        c.state='scouting'
+        c.live=c.alarm=True
+        c.track=False
+        c.goal=(0.,0.)
+        c.pose=(*c.goal,0.)
+        c.fires=[(4.,2.,1.)]
+        c.dwell_until=None
+        for stamp in (1.,1.15,1.30,1.45):
+            self.r.scout.sample(c.goal,stamp)
+        Controller.finished(c,Bool(data=True))
+        self.assertTrue(c.alarm)
+        self.assertIsNone(c.dwell_until)
+        self.assertEqual(c.response.metrics.skipped,1)
+        c.plan_incident.assert_called_once()
+        c.report.assert_not_called()
+
     def test_scout_stop_never_dismisses_alarm(self):
         c = Mock(spec=Controller)
         c.state='scouting'
+        c.response=self.r
         c.live=c.alarm=True
         c.track=False
         c.goal=(.5,.6)

@@ -61,9 +61,56 @@ def route_seconds(path, rate):
     return (length / .85 + max(1, len(path)-1)*2.) / max(.15, min(1., rate))
 
 
+class SurveyMetrics:
+    """Distance-based statistics, not counts of messages or stationary frames."""
+    def __init__(self):
+        self.anchor = None
+        self.length = self.repeated = 0.
+        self.tail = self.tail_at = None
+        self.visited = {}
+        self.plan_ms = []
+        self.skipped = self.redirects = 0
+        self.check_gain_at = 0.
+
+    def sample(self, pos, coverage, stamp):
+        pos = tuple(pos[:2])
+        if self.anchor is not None:
+            gap = math.dist(pos, self.anchor)
+            # Ignore sub-centimetre wheel settling and break at pose resets.
+            if .01 <= gap < 1.5:
+                n = math.ceil(gap/.05)
+                for k in range(1, n+1):
+                    u = k/n
+                    cell = tuple(math.floor((x+(y-x)*u)/.25) for x,y in zip(self.anchor,pos))
+                    self.length += gap/n
+                    entry = self.visited.get(cell)
+                    # A fresh entry after at least 1 m away, not time spent
+                    # turning or jittering within the same 25 cm cell.
+                    again = entry is not None and (self.length-entry[0] >= 1. or entry[1])
+                    if again:
+                        self.repeated += gap/n
+                    self.visited[cell] = (self.length, again)
+            if gap >= .01:
+                self.anchor = pos
+        else:
+            self.anchor = pos
+        if self.tail is None and coverage >= 99.:
+            self.tail, self.tail_at = self.length, stamp
+
+    def summary(self, end):
+        return dict(scout_length=round(self.length, 2),
+                    repeat_pct=round(100*self.repeated/max(self.length, .01), 2),
+                    tail_length=None if self.tail is None else round(self.length-self.tail, 2),
+                    tail_seconds=None if self.tail_at is None else round(max(0., end-self.tail_at), 2),
+                    mean_plan_ms=round(sum(self.plan_ms)/max(1,len(self.plan_ms)), 1),
+                    max_plan_ms=round(max(self.plan_ms, default=0.), 1),
+                    skipped_dwells=self.skipped, early_redirects=self.redirects)
+
+
 class Response:
     def __init__(self, scout, cfg, started):
         self.scout = scout
+        self.metrics = SurveyMetrics()
         self.strategy = cfg['strategy']
         self.started = started
         self.deadline = started+cfg['budget'] if self.strategy == 'timed' else None
