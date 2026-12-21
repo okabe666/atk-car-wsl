@@ -16,7 +16,7 @@ if [[ $1 == stop ]]; then
 fi
 if [[ $1 == check ]]; then
     source "$CAR_WS/install/setup.bash"
-    shift 2
+    shift 3
     exec "$@"
 fi
 exec 9>"$HOME/session.lock"

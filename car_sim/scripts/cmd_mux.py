@@ -27,7 +27,8 @@ class CmdMux(Node):
         self.rate = float(self.get_parameter('rate').value)
         self.stale_s = float(self.get_parameter('stale_s').value)
 
-        self.mode = 'imu'
+        # A live board may already be tilted before the first pose arrives.
+        self.mode = 'stop' if self.declare_parameter('real_board', False).value else 'imu'
         self.imu_cmd = None
         self.imu_time = None
         self.auto_cmd = None
@@ -43,7 +44,7 @@ class CmdMux(Node):
         self.timer = self.create_timer(1.0 / self.rate, self.tick)
         self.counter = 0
 
-        self.get_logger().info('cmd_mux 就绪，当前模式：imu')
+        self.get_logger().info('cmd_mux 就绪，当前模式：' + self.mode)
 
     def on_imu(self, msg):
         self.imu_cmd = msg

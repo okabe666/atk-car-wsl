@@ -56,7 +56,7 @@ class ViewControl(Node):
             self.map_height = 30.0
         else:
             self.map_height = 7.5
-        self.mode = 'third'
+        self.mode = 'overview'
         self.applied = None
         self.last_try = 0.0
         self.start_time = time.monotonic()
@@ -66,15 +66,11 @@ class ViewControl(Node):
 
     def on_view(self, msg):
         mode = msg.data.strip()
-        # The warehouse map is only useful in the global top-down view; a
-        # first-person camera clips into shelves and hides the grid/path.
-        if mode == 'overview' and self.scene in ('warehouse', 'fire'):
-            self.mode = 'third'
+        if mode == 'overview':
+            self.mode = 'overview'
             self.applied = None
             self.apply()
             return
-        if self.scene == 'warehouse' and mode == 'first':
-            mode = 'third'
         if mode in ('first', 'third') and mode != self.mode:
             self.mode = mode
             self.applied = None
@@ -95,13 +91,17 @@ class ViewControl(Node):
             return
         self.last_try = now
         try:
-            if self.mode == 'first':
+            if self.mode in ('first', 'third'):
+                follow = ("track_mode: 4, follow_target: {name: 'car'}, "
+                          "follow_offset: {x: -2.6, y: 0, z: 1.8}, "
+                          "track_target: {name: 'car'}, follow_pgain: 0.8, track_pgain: 0.8")
+                cmd = FIRST_CMD if self.mode == 'first' else FIRST_CMD[:-1] + [follow]
                 p = subprocess.run(
-                    FIRST_CMD, capture_output=True, text=True, timeout=5,
+                    cmd, capture_output=True, text=True, timeout=5,
                     env=os.environ.copy())
                 if p.returncode != 0:
                     self.get_logger().warn(
-                        'first view failed: %s' % (p.stderr or p.stdout).strip()[:160])
+                        'camera follow failed: %s' % (p.stderr or p.stdout).strip()[:160])
                     return
             else:
                 p = subprocess.run(

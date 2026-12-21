@@ -49,6 +49,7 @@ def main():
     stop = threading.Event()
 
     def serial_to_sock():
+        next_imu_log = 0.0
         while not stop.is_set():
             try:
                 data = ser.read_until(size=512)
@@ -57,7 +58,12 @@ def main():
                 stop.set()
                 return
             if data:
-                log_line("BOARD->WSL", data)
+                # Pass every frame to ROS; sample only the high-rate IMU log.
+                if not data.startswith(b'IMU '):
+                    log_line("BOARD->WSL", data)
+                elif time.monotonic() >= next_imu_log:
+                    log_line("BOARD->WSL", data)
+                    next_imu_log = time.monotonic() + 1.0
                 try:
                     sock.sendall(data)
                 except Exception as exc:

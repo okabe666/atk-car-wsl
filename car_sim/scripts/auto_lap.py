@@ -118,17 +118,83 @@ class AutoLap(Node):
 
     def on_warehouse_path(self, msg):
         if not self.warehouse:
+            # The controller publishes an empty task on reset. A previous
+            # race finish must not latch forever after the car returns home.
+            if not msg.poses:
+                self.finished = False
+                self.laps = self.prev_idx = 0
+                self.elapsed = 0.0
             return
         pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
-        if len(pts) < 2:
-            return
         self.path = pts
         self.n = len(pts)
         self.finished = False
-        self.have_path = True
-        self.prev_idx = 0
+        self.have_path = bool(pts)
+        # For a controller-generated map route, pose 0 is the checked origin
+        # of the first segment, not a goal to turn back to after braking.
+        # Preserve standalone goals and legacy paths without a map frame.
+        self.prev_idx = 1 if (len(pts) >= 2 and msg.header.frame_id == 'map' and
+                              self.have_odom and math.hypot(self.x-pts[0][0], self.y-pts[0][1]) < .35) else 0
+        self.aligning = True
+        self.pub.publish(Twist())  # cancel any command left over from the old route
+        if not pts:
+            return
         self.pub_finished.publish(Bool(data=False))
         self.get_logger().info('warehouse path received: %d points' % len(pts))
+
+    def warehouse_tick(self, cmd):
+        if not self.have_path:
+            self.pub.publish(cmd)
+            return
+
+        # Only consume points actually reached, even if the route doubles back
+        # near the car or the final goal is already within the arrival radius.
+        while self.prev_idx < self.n:
+            tx, ty = self.path[self.prev_idx]
+            dx, dy = tx - self.x, ty - self.y
+            distance = math.hypot(dx, dy)
+            tolerance = 0.07 if self.prev_idx == self.n - 1 else 0.035
+            if distance > tolerance:
+                break
+            self.prev_idx += 1
+            self.aligning = True
+        else:
+            self.have_path = False
+            self.finished = True
+            self.pub.publish(cmd)
+            self.pub_finished.publish(Bool(data=True))
+            return
+
+        scale = self.rt_scale if self.rt_scale is not None \
+            else float(self.get_parameter('speed_scale').value)
+        speed = min(0.8, self.v_target * scale)
+        if speed < 0.01:
+            self.pub.publish(cmd)
+            return
+
+        # Correct cross-track error on this leg only. Never look through a
+        # corner to the next leg, even when the next segment is very short.
+        if self.prev_idx:
+            ax, ay = self.path[self.prev_idx - 1]
+            vx, vy = tx - ax, ty - ay
+            length = math.hypot(vx, vy)
+            if length > 1e-6:
+                remaining = (dx * vx + dy * vy) / length
+                back = max(0.0, min(length, remaining - min(self.lookahead, 0.35)))
+                dx -= back * vx / length
+                dy -= back * vy / length
+        alpha = wrap_angle(math.atan2(dy, dx) - self.yaw)
+        # Hysteresis prevents repeated switching between turning and driving.
+        if abs(alpha) > 0.24:
+            self.aligning = True
+        elif abs(alpha) < 0.07:
+            self.aligning = False
+        cmd.angular.z = max(-self.max_w, min(self.max_w, 2.5 * alpha))
+        if not self.aligning:
+            # Brake before the waypoint (URDF linear acceleration limit: 1 m/s²).
+            brake = math.sqrt(2 * 0.65 * max(0.0, distance - tolerance))
+            cmd.linear.x = min(speed, max(0.04, brake), 1.8 * distance) * (1 - abs(alpha))
+        self.pub.publish(cmd)
 
     def nearest_index(self):
         best = 0
@@ -175,15 +241,18 @@ class AutoLap(Node):
             self.pub.publish(cmd)
             return
 
-        if self.warehouse and not self.have_path:
-            self.pub.publish(cmd)
+        if self.warehouse:
+            self.warehouse_tick(cmd)
             return
 
         idx, dist = self.nearest_index()
 
         if not self.closed:
             ex, ey = self.path[-1]
-            if not self.finished and math.hypot(self.x - ex, self.y - ey) < 0.18:
+            finish_distance = math.hypot(self.x - ex, self.y - ey)
+            if self.finished and finish_distance > 0.5:
+                self.finished = False
+            if not self.finished and finish_distance < 0.18:
                 self.finished = True
                 self.pub_finished.publish(Bool(data=True))
                 self.get_logger().info('race scene: reached finish, stopped')
@@ -204,26 +273,6 @@ class AutoLap(Node):
             else float(self.get_parameter('speed_scale').value)
         v_base = self.v_target * scale
         if v_base < 0.01:
-            self.pub.publish(cmd)
-            return
-
-        if self.warehouse:
-            # Robust waypoint follower for map-selected goals: turn in place
-            # first, then drive to the next waypoint.  Pure pursuit on a
-            # two-point path can orbit when the goal is behind the car.
-            if self.n < 2:
-                self.pub.publish(cmd)
-                return
-            tgt = idx + 1 if idx < self.n - 1 else idx
-            lx, ly = self.path[tgt]
-            alpha = wrap_angle(math.atan2(ly - self.y, lx - self.x) - self.yaw)
-            if abs(alpha) > 0.35:
-                cmd.linear.x = 0.0
-                cmd.angular.z = math.copysign(self.max_w * 0.8, alpha)
-            else:
-                cmd.linear.x = v_base
-                w = 2.0 * v_base * math.sin(alpha) / max(0.35, self.lookahead)
-                cmd.angular.z = max(-self.max_w, min(self.max_w, w))
             self.pub.publish(cmd)
             return
 

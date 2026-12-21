@@ -165,19 +165,59 @@
   </gazebo>
 
   <gazebo reference="rear_left_wheel">
+    <sensor name="drill_rear_left_wheel" type="contact">
+      <always_on>true</always_on>
+      <update_rate>20</update_rate>
+      <contact>
+        <collision>rear_left_wheel_collision</collision>
+        <topic>/drill/contacts</topic>
+      </contact>
+    </sensor>
     <mu1>1.0</mu1><mu2>1.0</mu2>
   </gazebo>
   <gazebo reference="rear_right_wheel">
+    <sensor name="drill_rear_right_wheel" type="contact">
+      <always_on>true</always_on>
+      <update_rate>20</update_rate>
+      <contact>
+        <collision>rear_right_wheel_collision</collision>
+        <topic>/drill/contacts</topic>
+      </contact>
+    </sensor>
     <mu1>1.0</mu1><mu2>1.0</mu2>
   </gazebo>
   <gazebo reference="front_left_wheel">
+    <sensor name="drill_front_left_wheel" type="contact">
+      <always_on>true</always_on>
+      <update_rate>20</update_rate>
+      <contact>
+        <collision>front_left_wheel_collision</collision>
+        <topic>/drill/contacts</topic>
+      </contact>
+    </sensor>
     <mu1>0.05</mu1><mu2>0.05</mu2>
   </gazebo>
   <gazebo reference="front_right_wheel">
+    <sensor name="drill_front_right_wheel" type="contact">
+      <always_on>true</always_on>
+      <update_rate>20</update_rate>
+      <contact>
+        <collision>front_right_wheel_collision</collision>
+        <topic>/drill/contacts</topic>
+      </contact>
+    </sensor>
     <mu1>0.05</mu1><mu2>0.05</mu2>
   </gazebo>
 
   <gazebo reference="base_link">
+    <sensor name="drill_base_link" type="contact">
+      <always_on>true</always_on>
+      <update_rate>20</update_rate>
+      <contact>
+        <collision>base_link_collision</collision>
+        <topic>/drill/contacts</topic>
+      </contact>
+    </sensor>
     <material>Gazebo/Blue</material>
   </gazebo>
 

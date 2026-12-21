@@ -5,7 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
@@ -58,6 +58,7 @@ def generate_launch_description():
         executable='parameter_bridge',
         arguments=[
             '/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist',
+            '/drill/contacts@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts',
             '/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
             '/model/car/pose@geometry_msgs/msg/PoseStamped[gz.msgs.Pose',
         ],
@@ -106,6 +107,7 @@ def generate_launch_description():
     cmd_mux = Node(
         package='car_sim',
         executable='cmd_mux.py',
+        parameters=[{'real_board': use_serial}],
         output='screen')
 
     view_control = Node(
@@ -114,24 +116,15 @@ def generate_launch_description():
         parameters=[{'scene': scene}],
         output='screen')
 
+    controller = Node(
+        package='car_sim', executable='fire_sim.py',
+        parameters=[{'scene': scene, 'use_serial': use_serial}], output='screen')
     warehouse_ui = Node(
-        package='car_sim',
-        executable='warehouse_ui.py',
-        condition=IfCondition(PythonExpression(["'", scene, "' in ('warehouse','fire')"])),
-        output='screen')
-
-    fire_sim = Node(
-        package='car_sim',
-        executable='fire_sim.py',
-        parameters=[{
-            'map_file': os.path.join(pkg_share, 'config', 'warehouse_map.pgm'),
-            'exit_x': 0.0,
-            'exit_y': 14.5,
-        }],
-        condition=IfCondition(PythonExpression(["'", scene, "' == 'fire'"])),
-        output='screen')
+        package='car_sim', executable='warehouse_ui.py',
+        condition=UnlessCondition(LaunchConfiguration('external_console')), output='screen')
 
     return LaunchDescription([
+        DeclareLaunchArgument('external_console', default_value='false'),
         DeclareLaunchArgument(
             'gz_args',
             default_value=default_gz_args,
@@ -168,5 +161,5 @@ def generate_launch_description():
         cmd_mux,
         view_control,
         warehouse_ui,
-        fire_sim,
+        controller,
     ])

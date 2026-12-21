@@ -21,7 +21,8 @@ def command(action, *args):
     cmd = WSL + ['unshare', '-m', '--propagation', 'private', 'bash']
     if action == 'setup':
         return cmd + [linux_entry('setup.sh')]
-    return cmd + [linux_entry('enter.sh'), action, str(PORT), *args]
+    return cmd + [linux_entry('enter.sh'), action, str(PORT),
+                  os.environ.get('BOARD_SERIAL_PORT', 'NONE'), *args]
 
 
 def board_port():
@@ -35,8 +36,9 @@ def board_port():
     raise SystemExit(f'CH340 ports: {ports}. Set BOARD_SERIAL_PORT to the correct COM port.')
 
 
-def run(scene):
-    port = board_port()
+def run(scene, simulation_only=False):
+    port = 'NONE' if simulation_only else board_port()
+    os.environ['BOARD_SERIAL_PORT'] = port
     print(f'{scene} | {port} @ 115200 | Ubuntu-22.04 | Ctrl+C to stop', flush=True)
     logs = ROOT / 'logs'
     logs.mkdir(exist_ok=True)
@@ -55,8 +57,9 @@ def run(scene):
             sim = subprocess.Popen(command(scene), stdout=log, stderr=subprocess.STDOUT)
         link = None
         try:
-            link = subprocess.Popen([str(PY), '-I', '-u', str(client)], env=env)
-            while sim.poll() is None and link.poll() is None:
+            if not simulation_only:
+                link = subprocess.Popen([str(PY), '-I', '-u', str(client)], env=env)
+            while sim.poll() is None and (link is None or link.poll() is None):
                 time.sleep(0.3)
             if sim.poll() is None:
                 try:
@@ -79,7 +82,7 @@ def run(scene):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', nargs='?', default='warehouse',
-                        choices=['setup', 'build', 'check', 'stop', 'warehouse', 'fire', 'race', 'oval'])
+                        choices=['setup', 'build', 'check', 'stop', 'pc', 'warehouse', 'fire', 'race', 'oval'])
     parser.add_argument('args', nargs=argparse.REMAINDER)
     opts = parser.parse_args()
     if opts.action == 'setup':
@@ -92,7 +95,7 @@ def main():
         raise SystemExit('Run car.cmd setup first')
     if Path(sys.executable).absolute() != PY:
         return subprocess.call([str(PY), '-I', '-X', 'utf8', __file__, opts.action])
-    run(opts.action)
+    run('warehouse' if opts.action == 'pc' else opts.action, opts.action == 'pc')
 
 
 if __name__ == '__main__':

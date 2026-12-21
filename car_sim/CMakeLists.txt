@@ -17,6 +17,11 @@ install(PROGRAMS
   scripts/view_control.py
   scripts/warehouse_ui.py
   scripts/fire_sim.py
+  scripts/route_grid.py
+  scripts/fire_marker.py
+  scripts/drill_rules.py
+  scripts/patrol.py
+  scripts/observation.py
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

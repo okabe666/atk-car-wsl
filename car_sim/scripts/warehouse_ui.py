@@ -1,544 +1,1169 @@
 #!/usr/bin/env python3
-"""Warehouse map / A* UI for the simulation car.
-
-Displays the detailed SLAM map from the training project, lets the user choose
-a start and a goal by clicking, plans an 8-connected A* route, teleports the car
-to the start, publishes the path and switches the car to auto mode.
-"""
-import heapq
+"""Persistent ATK drill console. The drill centre owns all simulation state."""
+import json
 import math
 import os
-import subprocess
-import threading
-import tkinter as tk
 from pathlib import Path
+import subprocess
+import time
+import tkinter as tk
 
 import numpy as np
-import rclpy
-from PIL import Image, ImageTk
-from ament_index_python.packages import get_package_share_directory
-from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Path as RosPath
-from rclpy.node import Node
-from std_msgs.msg import String
-
-from view_control import GZ  # reuse the same gz executable lookup
+from PIL import Image, ImageDraw, ImageTk
 
 
-class WarehousePlanner(Node):
-    def __init__(self):
-        super().__init__('warehouse_ui')
-        self.pub_path = self.create_publisher(RosPath, '/warehouse_path', 10)
-        self.pub_mode = self.create_publisher(String, '/control_mode', 10)
-        self.pose = None
-        self.nav_cb = None
-        self.create_subscription(PoseStamped, '/model/car/pose', self.on_pose, 20)
-        self.create_subscription(String, '/board_nav_request', self.on_board_nav, 10)
-
-    def on_board_nav(self, msg):
-        if self.nav_cb is not None:
-            self.nav_cb(msg.data)
-
-    def on_pose(self, msg):
-        p = msg.pose.position
-        q = msg.pose.orientation
-        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        self.pose = (p.x, p.y, yaw)
-
-    def publish_path(self, points):
-        msg = RosPath()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'map'
-        for x, y in points:
-            ps = PoseStamped()
-            ps.header = msg.header
-            ps.pose.position.x = x
-            ps.pose.position.y = y
-            ps.pose.orientation.w = 1.0
-            msg.poses.append(ps)
-        self.pub_path.publish(msg)
-        self.pub_mode.publish(String(data='auto'))
-        # The board draws the planned route from a compact #PATH line.  Write
-        # it directly to the VM PTY as well (more reliable than relying on
-        # imu_serial's callback ordering).
-        pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
-        if len(pts) > 12:
-            step = (len(pts) - 1) / 11.0
-            pts = [pts[int(round(i * step))] for i in range(12)]
-        parts = ['#PATH', str(len(pts))]
-        for x, y in pts:
-            parts.append('%d' % int(round(x * 100.0)))
-            parts.append('%d' % int(round(y * 100.0)))
-        try:
-            with open('/tmp/ttyV0', 'wb', buffering=0) as f:
-                f.write((' '.join(parts) + '\n').encode())
-        except OSError:
-            pass
+TITLE = '仓库路径规划 · ATK'
+EXIT = (0., 14.5)
+SCENES = {'warehouse': '仓库导航', 'race': '竞速跑道', 'oval': '环形跑道', 'fire': '火灾巡检'}
+SOURCES = {'proxy': '实板代操作', 'board': '实板操作', 'pc': 'PC 调试'}
+VIEWS = {'first': '第一人称', 'third': '跟车', 'overview': '俯视'}
+STATES = {'idle': '待命', 'planning': '规划中', 'running': '行驶中', 'paused': '已暂停',
+          'stopped': '已停止', 'arrived': '已到达', 'waiting': '等待中', 'fire': '火警',
+          'escaping': '疏散中', 'safe': '已脱险', 'blocked': '受阻', 'error': '异常',
+          'switching': '切换中', 'patrol': '巡检中'}
+EMPTY = dict(scene='warehouse', sim=False, board=False, map='unknown', proxy=False, port='',
+             source='', speed=None, view='', state='waiting', notice='', pose=None, goal=None,
+             path=[], trail=[], patrol=False, patrol_points=[], patrol_labels=[], patrol_index=0,
+             laps=0, patrol_route=[], observe_radius=0., pending_fire=False,
+             fires=[], countdown=None, muted=False, alarm=False, locked=False,
+             remaining=None, elapsed=None, replans=None, result=None,
+             imu_online=False, calibrating=False, driving=False, tilt=(0,0), velocity=(0,0))
+NAVY, INK, SLATE = '#10283d', '#16344b', '#526c81'
+BLUE, TEAL, RED, ORANGE = '#1260c5', '#007967', '#bc2334', '#c74510'
+PAPER, SOFT, FIELD = '#ffffff', '#e9f0f6', '#dfeaf2'
+OBSERVE, PREVIEW, TRACE = '#803bb2', '#798fa6', '#da2c97'
+FONT = 'WenQuanYi Zen Hei'
 
 
-class PlannerWindow:
-    def __init__(self, root):
-        self.root = root
-        self.root.title('仓库路径规划 · ATK')
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        height = max(510, sh - 150)
-        width = max(420, int(height * 0.58))
-        root.geometry(f'{width}x{height}+{max(0, sw-width-60)}+45')
-        root.minsize(410, 490)
-        root.configure(bg='#f1f5f9')
-        root.option_add('*Font', ('WenQuanYi Zen Hei', 11))
-        self.north_up = True
-        self.viewport = None
-        self.resize_job = None
-        top = tk.Frame(root, bg='#162f44', padx=12, pady=8)
-        top.pack(fill='x')
-        self.heading = tk.Label(top, text='出口朝上  ·  +Y ↑', fg='white', bg='#162f44')
-        self.heading.pack(side='left')
-        self.orientation = tk.Button(top, text='板端方向', command=self.flip_view)
-        self.orientation.pack(side='right', padx=(6, 0))
-        tk.Button(top, text='恢复俯视', command=self.reset_camera).pack(side='right')
-        bottom = tk.Frame(root, bg='#f1f5f9', padx=12, pady=8)
-        bottom.pack(side='bottom', fill='x')
-        self.status = tk.Label(bottom, text='左键选起点，右键选终点', anchor='w',
-                               bg='#f1f5f9', fg='#254764')
-        self.status.pack(fill='x', pady=(0, 6))
-        bar = tk.Frame(bottom, bg='#f1f5f9')
-        bar.pack(fill='x')
-        tk.Button(bar, text='设为出口', command=self.set_exit_goal).pack(side='left')
-        tk.Button(bar, text='清除选择', command=self.clear).pack(side='left', padx=6)
-        tk.Button(bar, text='规划并出发', command=self.plan_and_go, bg='#0b6680',
-                  fg='white', activebackground='#125379', activeforeground='white').pack(side='right')
-        tk.Label(root, text='深蓝：实体  ·  浅灰：安全边界  ·  白色：可选', bg='#f1f5f9',
-                 fg='#415972', pady=4).pack(side='top', fill='x')
-        self.canvas = tk.Canvas(root, width=1, height=1, bg='#e3ebf2', highlightthickness=0)
-        self.canvas.pack(fill='both', expand=True)
+def font(size=14, bold=False):
+    return (FONT, -size, 'bold' if bold else 'normal')
 
-        self.yaw_origin, self.resolution = -15.5, 0.05
-        self.yaw_origin_x = -14.3
-        self.map_path = Path(get_package_share_directory('car_sim')) / 'config' / 'warehouse_map.pgm'
-        im = Image.open(self.map_path).convert('L')
-        self.arr = np.array(im)
-        print(f'Warehouse map: {self.map_path}, size={im.size}, occupied={np.count_nonzero(self.arr == 0)}', flush=True)
-        h, w = self.arr.shape
-        rgb = np.zeros((h, w, 3), dtype=np.uint8)
-        rgb[self.arr >= 250] = (255, 255, 255)
-        rgb[(self.arr > 0) & (self.arr < 250)] = (227, 235, 242)
-        rgb[self.arr == 0] = (32, 55, 75)
 
-        # Free cells, with the unknown/gray area treated as blocked.  Inflate
-        # the obstacles by roughly the car half-width plus a safety margin.
-        free = self.arr >= 250
+def config_dir():
+    source = Path(__file__).resolve().parents[1] / 'config'
+    if (source / 'warehouse_map.pgm').is_file():
+        return source
+    from ament_index_python.packages import get_package_share_directory
+    return Path(get_package_share_directory('car_sim')) / 'config'
+
+
+def fire_config(values):
+    try:
+        count, lo, hi = (int(values[k]) for k in ('count', 'minimum', 'maximum'))
+        radius = float(values['radius'])
+    except (ValueError, OverflowError):
+        raise ValueError('请填写数字；火源数量和定时秒数须为整数') from None
+    if not 1 <= count <= 3:
+        raise ValueError('火源数量须为 1 至 3 个')
+    if not .6 <= radius <= 2.5:
+        raise ValueError('危险半径须为 0.6 至 2.5 米')
+    if not 1 <= lo <= hi <= 3600:
+        raise ValueError('定时范围须为 1 至 3600 秒，下限不能大于上限')
+    return dict(count=count, radius=radius, minimum=lo, maximum=hi,
+                auto=values['auto'], spread=values['spread'], alarm=values['alarm'])
+
+
+def track(scene):
+    return scene in ('race', 'oval')
+
+
+def detected(s):
+    # An armed timer or an unobserved fire is not an alarm, even in the fire scene.
+    return bool(s['fires'] or s['alarm'] or s['state'] in ('fire', 'escaping'))
+
+
+def show_patrol(s):
+    return not track(s['scene']) and not detected(s) and (s['patrol'] or s['state'] == 'patrol')
+
+
+class Atlas:
+    """PGM row 0 is south. All backdrops share a north-up metres-to-image transform."""
+    resolution = .05
+    origin = (-14.3, -15.5)
+
+    def __init__(self, directory):
+        with Image.open(directory / 'warehouse_map.pgm') as im:
+            data = np.asarray(im.convert('L'))
+        h, w = data.shape
+        free = data >= 250
         blocked = ~free
-        infl = blocked.copy()
+        inflated = blocked.copy()
         for dy in range(-9, 10):
             for dx in range(-9, 10):
-                if dx * dx + dy * dy > 81:
-                    continue
-                ys = slice(max(0, dy), h + min(0, dy))
-                xs = slice(max(0, dx), w + min(0, dx))
-                yt = slice(max(0, -dy), h + min(0, -dy))
-                xt = slice(max(0, -dx), w + min(0, -dx))
-                infl[ys, xs] |= blocked[yt, xt]
-        self.walkable = ~infl
-        rgb[free & infl] = (210, 222, 230)
-        rows, cols = np.where(free | (self.arr == 0))
-        self.crop = (max(0, cols.min()-7), max(0, rows.min()-7),
-                     min(w, cols.max()+8), min(h, rows.max()+8))
-        self.base_image = Image.fromarray(rgb).crop(self.crop)
-        self.start = None
-        self.goal = None
-        self.path = []
-        self.path_item = None
-        self.markers = []
-        self.exit_px = self.to_pixel(0.0, 14.5)
+                if dx*dx + dy*dy <= 81:
+                    inflated[max(0, dy):h+min(0, dy), max(0, dx):w+min(0, dx)] |= blocked[
+                        max(0, -dy):h+min(0, -dy), max(0, -dx):w+min(0, -dx)]
+        self.walkable = ~inflated
+        rgb = np.full((h, w, 3), (223, 234, 242), dtype=np.uint8)
+        rgb[free & inflated] = (186, 206, 222)
+        rgb[self.walkable] = (255, 255, 255)
+        rgb[data == 0] = (25, 53, 76)
+        rows, cols = np.where(free | (data == 0))
+        l, t, r, b = (max(0, int(cols.min())-7), max(0, int(rows.min())-7),
+                      min(w, int(cols.max())+8), min(h, int(rows.max())+8))
+        self.crop = l, t, r, b
+        base = Image.fromarray(rgb[t:b, l:r][::-1])
+        self.layers = {'warehouse': (base, self.origin[0]+l*.05, self.origin[1]+b*.05)}
+        # Static references only; the active route always comes from /drill/status.
+        race = np.loadtxt(directory / 'race_path.txt', usecols=(0, 1))
+        angle = np.linspace(0, math.tau, 181)
+        for name, line in [('race', race), ('oval', np.c_[4.2*np.cos(angle), 2.6*np.sin(angle)])]:
+            left, bottom = line.min(axis=0)-1.1
+            right, top = line.max(axis=0)+1.1
+            img = Image.new('RGB', (math.ceil((right-left)*20), math.ceil((top-bottom)*20)), FIELD)
+            draw = ImageDraw.Draw(img)
+            pts = [((x-left)*20, (top-y)*20) for x, y in line]
+            for color, width in [(SLATE, 27), (PAPER, 24), ('#aec6d6', 1)]:
+                draw.line(pts, fill=color, width=width, joint='curve')
+            self.layers[name] = img, left, top
 
-        self.canvas.bind('<Configure>', self.on_resize)
-        self.canvas.bind('<Button-1>', self.on_left)
-        self.canvas.bind('<Button-3>', self.on_right)
-        self.root.protocol('WM_DELETE_WINDOW', self.on_close)
-
-        self.node = WarehousePlanner()
-        self.node.nav_cb = self.on_board_nav
-        self.camera = self.node.create_publisher(String, '/view_mode', 10)
-        self.thread = threading.Thread(target=self._spin, daemon=True)
-        self.thread.start()
-        self.root.after(150, self.update_robot)
-        self.root.after(3200, self.arrange_windows)
-
-    def arrange_windows(self, retries=5):
-        script = Path('/project/wsl_scripts/window_layout.py')
-        if not script.is_file() or not os.environ.get('CAR_WS'):
-            return
-        proc = subprocess.run(['python3', '-I', str(script)], capture_output=True, timeout=3)
-        if proc.returncode and retries:
-            self.root.after(1300, self.arrange_windows, retries-1)
-
-    def reset_camera(self):
-        self.north_up = True
-        self.render_map()
-        self.camera.publish(String(data='overview'))
-        self.status.config(text='已请求 Gazebo 恢复仓库俯视')
-
-    def flip_view(self):
-        self.north_up = not self.north_up
-        self.render_map()
-
-    def on_resize(self, event):
-        if self.resize_job is not None:
-            self.root.after_cancel(self.resize_job)
-        self.resize_job = self.root.after(45, self.render_map)
-
-    def render_map(self):
-        self.resize_job = None
-        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if min(cw, ch) < 10:
-            return
-        w, h = self.base_image.size
-        scale = min(cw / w, ch / h)
-        iw, ih = max(1, round(w * scale)), max(1, round(h * scale))
-        x, y = (cw - iw) // 2, (ch - ih) // 2
-        self.viewport = x, y, iw / w, ih / h
-        source = self.base_image.transpose(Image.Transpose.FLIP_TOP_BOTTOM) if self.north_up else self.base_image
-        self.image = ImageTk.PhotoImage(source.resize((iw, ih), Image.Resampling.NEAREST))
-        self.canvas.delete('base')
-        self.canvas.create_image(x, y, anchor='nw', image=self.image, tags='base')
-        self.canvas.tag_lower('base')
-        self.heading.config(text='出口朝上  ·  +Y ↑' if self.north_up else '旧板方向  ·  +Y ↓')
-        self.orientation.config(text='旧板方向' if self.north_up else '仿真方向')
-        self.draw_markers()
-        self.draw_robot()
-
-    def screen_point(self, col, row):
-        # Map cell centres, not cell edges, to the scaled image on the canvas.
-        x, y, sx, sy = self.viewport
-        left, top, _, bottom = self.crop
-        i = bottom - 1 - row if self.north_up else row - top
-        return x + (col - left + 0.5) * sx, y + (i + 0.5) * sy
-
-    def clicked_cell(self, event):
-        if self.viewport is None:
-            return None
-        x, y, sx, sy = self.viewport
-        left, top, right, bottom = self.crop
-        col = left + math.floor((event.x + 0.5 - x) / sx)
-        i = math.floor((event.y + 0.5 - y) / sy)
-        row = bottom - 1 - i if self.north_up else top + i
-        if left <= col < right and top <= row < bottom and self.walkable[row, col]:
-            return col, row
+    def selectable(self, x, y):
+        col = math.floor((x-self.origin[0])/self.resolution)
+        row = math.floor((y-self.origin[1])/self.resolution)
+        l, t, r, b = self.crop
+        if l <= col < r and t <= row < b and self.walkable[row, col]:
+            return [round(self.origin[0]+(col+.5)*.05, 3), round(self.origin[1]+(row+.5)*.05, 3)]
         return None
 
-    def _spin(self):
-        while rclpy.ok():
-            rclpy.spin_once(self.node, timeout_sec=0.1)
 
-    def to_world(self, col, row):
-        return (self.yaw_origin_x + (col + 0.5) * self.resolution,
-                self.yaw_origin + (row + 0.5) * self.resolution)
+class MapView(tk.Canvas):
+    def __init__(self, parent, atlas, pick, cancel):
+        super().__init__(parent, bg=FIELD, highlightthickness=0, width=1, height=1, cursor='crosshair')
+        self.atlas = atlas
+        self.status = EMPTY
+        self.drafts = []
+        self.mode = None
+        self.layer = 'warehouse'
+        self.zoom = 1.
+        self.offset = (0., 0.)
+        self.scale = 0.
+        self.pending = None
+        self.click = None
+        self.bind('<Configure>', self.resize_map)
+        self.bind('<Button-1>', lambda e: self.single(e, pick))
+        self.bind('<Double-Button-1>', lambda e: self.reset() if not self.mode else 'break')
+        self.bind('<Button-3>', lambda e: cancel())
+        self.bind('<MouseWheel>', lambda e: self.magnify(1.25 if e.delta > 0 else .8, e.x, e.y))
+        self.bind('<Button-4>', lambda e: self.magnify(1.25, e.x, e.y))
+        self.bind('<Button-5>', lambda e: self.magnify(.8, e.x, e.y))
+        self.bind('<Button-2>', self.anchor_pan)
+        self.bind('<B2-Motion>', self.pan)
+        self.bind('<ButtonRelease-2>', lambda e: self.configure(cursor='crosshair'))
 
-    def to_pixel(self, x, y):
-        return (int(round((x - self.yaw_origin_x) / self.resolution - 0.5)),
-                int(round((y - self.yaw_origin) / self.resolution - 0.5)))
+    def cancel_click(self):
+        if self.click is not None:
+            self.after_cancel(self.click)
+            self.click = None
 
-    def nearest_walkable(self, col, row):
-        if 0 <= row < self.arr.shape[0] and 0 <= col < self.arr.shape[1] and self.walkable[row, col]:
-            return col, row
-        for r in range(1, 40):
-            best = None
-            for dy in range(-r, r + 1):
-                for dx in range(-r, r + 1):
-                    if max(abs(dx), abs(dy)) != r:
-                        continue
-                    x, y = col + dx, row + dy
-                    if 0 <= y < self.arr.shape[0] and 0 <= x < self.arr.shape[1] and self.walkable[y, x]:
-                        best = (x, y)
-                        break
-                if best:
-                    return best
-        return None
+    def single(self, event, pick):
+        self.cancel_click()
+        if self.scale and not track(self.layer):
+            p = self.atlas.selectable(*self.world(event.x+.5, event.y+.5))
+            if self.mode:  # Each intentional draft click counts, even in quick succession.
+                pick(p)
+            else:
+                self.click = self.after(260, pick, p)
 
-    def on_left(self, event):
-        p = self.clicked_cell(event)
-        if p:
-            self.path = []
-            self.start = p
-            self.status.config(text='起点已设，请右键选择终点')
-            self.draw_markers()
-        else:
-            self.status.config(text='请选择白色区域，避开障碍和安全边界')
+    def anchor_pan(self, event):
+        self.configure(cursor='fleur')
+        self.anchor = event.x-self.offset[0], event.y-self.offset[1]
 
-    def on_right(self, event):
-        p = self.clicked_cell(event)
-        if p:
-            self.path = []
-            self.goal = p
-            self.status.config(text='终点已设，点击“规划并出发”')
-            self.draw_markers()
-        else:
-            self.status.config(text='请选择白色区域，避开障碍和安全边界')
+    def pan(self, event):
+        self.offset = event.x-self.anchor[0], event.y-self.anchor[1]
+        self.resize_map()
 
-    def clear(self):
-        self.start = None
-        self.goal = None
-        self.path = []
-        if self.path_item:
-            self.canvas.delete(self.path_item)
-            self.path_item = None
-        self.draw_markers()
-        self.status.config(text='请选择起点和终点')
-
-    def set_exit_goal(self):
-        self.path = []
-        self.goal = self.nearest_walkable(*self.exit_px)
-        self.status.config(text='终点已设为出口，点击“规划并出发”')
-        self.draw_markers()
-
-    def draw_markers(self):
-        if self.viewport is None:
+    def magnify(self, factor, x=None, y=None):
+        new = max(1., min(8., self.zoom*factor))
+        if new == self.zoom:
             return
-        for item in self.markers:
-            self.canvas.delete(item)
-        self.markers = []
-        if self.start:
-            x, y = self.screen_point(*self.start)
-            self.markers.append(self.canvas.create_oval(x - 9, y - 9, x + 9, y + 9,
-                                                        outline='#008800', width=3, tags='marker'))
-        if self.goal:
-            x, y = self.screen_point(*self.goal)
-            self.markers.append(self.canvas.create_oval(x - 9, y - 9, x + 9, y + 9,
-                                                        outline='#cc0000', width=3, tags='marker'))
-        # Permanently mark the fire exit at the end of the escape corridor.
-        ex, ey = self.screen_point(*self.exit_px)
-        self.markers.append(self.canvas.create_rectangle(ex - 13, ey - 9, ex + 13, ey + 9,
-                                                         outline='#00a040', width=2, tags='marker'))
-        self.markers.append(self.canvas.create_text(ex, ey + (17 if self.north_up else -17), text='EXIT',
-                                                    fill='#007a30', tags='marker'))
-        self.draw_path()
+        x = 0 if x is None else x-self.winfo_width()/2
+        y = 0 if y is None else y-self.winfo_height()/2
+        ratio = new/self.zoom
+        self.offset = tuple(a+(v-a)*ratio for a, v in zip((x, y), self.offset))
+        self.zoom = new
+        self.render()
 
-    def draw_path(self):
-        if self.path_item:
-            self.canvas.delete(self.path_item)
-        if len(self.path) < 2 or self.viewport is None:
-            self.path_item = None
+    def reset(self):
+        self.cancel_click()
+        self.zoom, self.offset = 1., (0., 0.)
+        self.render()
+        return 'break'
+
+    def resize_map(self, event=None):
+        if self.pending is None:
+            self.pending = self.after(16, self.render)
+
+    def screen(self, x, y):
+        return self.x0+(x-self.left)*self.scale, self.y0+(self.top-y)*self.scale
+
+    def world(self, x, y):
+        return self.left+(x-self.x0)/self.scale, self.top-(y-self.y0)/self.scale
+
+    def render(self):
+        if self.pending is not None:
+            self.after_cancel(self.pending)
+            self.pending = None
+        cw, ch = self.winfo_width(), self.winfo_height()
+        if min(cw, ch) < 8:
             return
-        coords = []
-        for col, row in self.path:
-            coords.extend(self.screen_point(col, row))
-        self.path_item = self.canvas.create_line(*coords, fill='#1565c0', width=3, tags='path')
-        self.canvas.tag_raise('marker')
-        self.canvas.tag_raise('robot')
+        image, self.left, self.top = self.atlas.layers[self.layer]
+        w, h = image.size
+        ratio = min((cw-4)/w, (ch-4)/h)*self.zoom
+        self.scale = ratio/self.atlas.resolution
+        limits = max(0., (w*ratio-cw)/2), max(0., (h*ratio-ch)/2)
+        self.offset = tuple(max(-m, min(m, v)) for m, v in zip(limits, self.offset))
+        self.x0 = (cw-w*ratio)/2+self.offset[0]
+        self.y0 = (ch-h*ratio)/2+self.offset[1]
+        # Resample just the viewport, not an 8x full-resolution backing store.
+        tile = image.transform((cw, ch), Image.Transform.AFFINE,
+                               (1/ratio, 0, -self.x0/ratio, 0, 1/ratio, -self.y0/ratio),
+                               resample=Image.Resampling.NEAREST, fillcolor=FIELD)
+        self.photo = ImageTk.PhotoImage(tile, master=self)
+        self.delete('base')
+        self.create_image(0, 0, anchor='nw', image=self.photo, tags='base')
+        self.tag_lower('base')
+        self.overlay()
 
-    def astar(self, start, goal):
-        h, w = self.walkable.shape
-        sx, sy = start
-        gx, gy = goal
-        if not self.walkable[sy, sx] or not self.walkable[gy, gx]:
-            return None
-        nbrs = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-                (-1, -1, 1.4142), (-1, 1, 1.4142), (1, -1, 1.4142), (1, 1, 1.4142)]
-        open_q = [(0.0, 0.0, sx + sy * w, sx, sy)]
-        g_score = {(sx, sy): 0.0}
-        came = {}
-        while open_q:
-            _, g, _, x, y = heapq.heappop(open_q)
-            if (x, y) == (gx, gy):
-                path = [(x, y)]
-                while (x, y) != (sx, sy):
-                    x, y = came[(x, y)]
-                    path.append((x, y))
-                path.reverse()
-                return path
-            if g > g_score.get((x, y), 1e30) + 1e-9:
+    def update_state(self, status, drafts, mode):
+        self.status, self.drafts, self.mode = status, drafts, mode
+        layer = status['scene'] if track(status['scene']) else 'warehouse'
+        if layer != self.layer:
+            self.layer = layer
+            self.reset()
+        else:
+            self.overlay()
+
+    def overlay(self):
+        if not self.scale:
+            return
+        s = self.status
+        self.delete('live')
+        patrol = show_patrol(s)
+        car = self.screen(*s['pose'][:2]) if s['pose'] else None
+        if self.layer == 'warehouse':
+            x, y = self.screen(*EXIT)
+            # Leave the actual target free for the goal and the car.
+            self.create_text(x+18, y, text='出口', anchor='w', font=font(12, True), fill=TEAL, tags='live')
+            if car and s['observe_radius'] and (patrol or s['pending_fire'] or s['countdown'] is not None):
+                x, y = car
+                r = s['observe_radius']*self.scale
+                self.create_oval(x-r, y-r, x+r, y+r, outline=OBSERVE, dash=(5, 3), width=2,
+                                 tags=('live', 'observation'))
+        if patrol and len(s['patrol_route']) > 1:
+            self.create_line([self.screen(*p) for p in s['patrol_route']], fill=PREVIEW, width=2,
+                             dash=(3, 5), tags=('live', 'preview'))
+        # Keep actual trail edges visible on a retraced segment. Never synthesize history from a plan.
+        if len(s['trail']) > 1:
+            self.create_line([self.screen(*p) for p in s['trail']], fill=TRACE, width=6,
+                             joinstyle='round', tags=('live', 'trail'))
+        if len(s['path']) >= 2:
+            route = [self.screen(*p) for p in s['path']]
+            if car and s['state'] in ('running', 'patrol', 'escaping', 'paused'):
+                route[0] = car
+            self.create_line(route, width=4, fill=PAPER, joinstyle='round', tags='live')
+            self.create_line(route, width=3, fill=BLUE, joinstyle='round', tags=('live', 'remaining'))
+        if s['goal']:
+            x, y = self.screen(*s['goal'])
+            self.create_oval(x-7, y-7, x+7, y+7, fill=PAPER, outline=BLUE, width=3, tags='live')
+            self.create_oval(x-2, y-2, x+2, y+2, fill=BLUE, outline='', tags='live')
+        if patrol:
+            self.checkpoints(car)
+        for i, point in enumerate(self.drafts, 1):
+            x, y = self.screen(*point)
+            self.create_oval(x-10, y-10, x+10, y+10, fill=ORANGE, outline=PAPER, width=2, tags='live')
+            self.create_text(x, y, text='起' if self.mode == 'debug' else str(i),
+                             fill=PAPER, font=font(13, True), tags='live')
+        for i, (x, y, radius) in enumerate(s['fires']):
+            self.flame(*self.screen(x, y), radius*self.scale, i)
+        if s['pose']:
+            x, y, a = s['pose']
+            x, y = self.screen(x, y)
+            c, d = math.cos(a), math.sin(a)
+            self.create_oval(x-12, y-12, x+12, y+12, fill=NAVY, outline=PAPER, width=2, tags='live')
+            arrow = [(x+u*c+v*d, y-u*d+v*c) for u, v in [(15, 0), (-7, 7), (-3, 0), (-7, -7)]]
+            self.create_polygon(arrow, fill='#33e6cf', outline=NAVY, width=1, tags='live')
+
+    def checkpoints(self, car):
+        s = self.status
+        w, h = self.winfo_width(), self.winfo_height()
+        reserved = [(*self.screen(*p), 21) for p in self.drafts]
+        if car:
+            reserved.append((*car, 25))
+        if s['goal']:
+            reserved.append((*self.screen(*s['goal']), 18))
+        for i, point in enumerate(s['patrol_points']):
+            x, y = self.screen(*point)
+            if not (0 <= x < w and 0 <= y < h):
                 continue
-            for dx, dy, cost in nbrs:
-                nx, ny = x + dx, y + dy
-                if nx < 0 or ny < 0 or nx >= w or ny >= h:
-                    continue
-                if not self.walkable[ny, nx]:
-                    continue
-                ng = g + cost
-                key = (nx, ny)
-                if ng < g_score.get(key, 1e30):
-                    g_score[key] = ng
-                    came[key] = (x, y)
-                    f = ng + math.hypot(gx - nx, gy - ny)
-                    heapq.heappush(open_q, (f, ng, nx + ny * w, nx, ny))
-        return None
+            color = TEAL if i < s['patrol_index'] else BLUE if i == s['patrol_index'] else SLATE
+            # Offset labels near the car, goal or another label on a small map.
+            for dx, dy in [(0, 0), (26, 0), (-26, 0), (0, -26), (0, 26),
+                           (20, -20), (-20, -20), (20, 20), (-20, 20)]:
+                a, b = x+dx, y+dy
+                if (9 <= a <= w-9 and 9 <= b <= h-9 and
+                        all((a-u)**2+(b-v)**2 >= d*d for u, v, d in reserved)):
+                    break
+            else:
+                continue
+            reserved.append((a, b, 19))
+            if dx or dy:
+                self.create_line(x, y, a, b, fill=color, tags='live')
+            self.create_oval(a-9, b-9, a+9, b+9, fill=color, outline=PAPER, tags='live')
+            self.create_text(a, b, text=str(i+1), font=font(12, True), fill=PAPER,
+                             tags=('live', 'checkpoint'))
 
-    def line_clear(self, a, b):
-        x0, y0 = a
-        x1, y1 = b
-        dx, dy = abs(x1 - x0), abs(y1 - y0)
-        sx = 1 if x0 < x1 else -1
-        sy = 1 if y0 < y1 else -1
-        err = dx - dy
-        while True:
-            if not self.walkable[y0, x0]:
+    def flame(self, x, y, r, index):
+        pulse = math.sin(time.monotonic()*8+index*2)
+        self.create_oval(x-r, y-r, x+r, y+r, fill='#ba1625', stipple='gray50',
+                         outline='#9c1221', width=2, tags=('live', 'fire'))
+        halo = r+3+2*pulse
+        self.create_oval(x-halo, y-halo, x+halo, y+halo, outline='#ff671c',
+                         dash=(5, 3), width=2, tags='live')
+        for size, rise, color, edge in [(1, 0, '#ff5a12', '#94152a'), (.57, 5, '#ffe264', '#ff9a23')]:
+            pts = [(x+u*size, y+v*size+rise) for u, v in [(-11, 2), (-7, -10), (-4, -5),
+                   (pulse*3, -19-3*pulse), (6, -6), (9, -9), (11, 3), (6, 11), (0, 13), (-7, 10)]]
+            self.create_polygon(pts, fill=color, outline=edge, width=2, tags='live')
+
+
+class Console:
+    def __init__(self, root, send):
+        self.root, self.send = root, send
+        self.s = EMPTY.copy()
+        self.last_status = 0.
+        self.online = False
+        self.mode, self.drafts = None, []
+        self.confirm = None
+        self.feedback, self.until = '', 0.
+        self.hold = {}
+        self.space_down = False
+        self.space_release = None
+        self.expected = None
+        self.layout_job = None
+        self.result_window = self.last_result = None
+        self.buttons, self.labels = {}, {}
+        self.button_styles = {}
+        self.expanded = False
+        self.compact = False
+        root.title(TITLE)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        width, height = min(583, sw-20), max(470, min(954, sh-126))
+        root.geometry(f'{width}x{height}+{max(0, sw-width-26)}+38')
+        root.minsize(410, 470)
+        root.configure(bg=SOFT)
+        root.option_add('*Font', font())
+        self.build()
+        self.root.bind('<Configure>', self.resize)
+        for key, action in [('Return', self.primary), ('KP_Enter', self.primary),
+                            ('Escape', self.cancel)]:
+            root.bind('<'+key+'>', lambda e, fn=action: self.shortcut(e, fn))
+        root.bind('<space>', self.stop_key)
+        root.bind('<KeyRelease-space>', self.release_space)
+        root.bind('<FocusOut>', self.release_space, add='+')
+        root.bind('<ButtonPress-1>', self.focus_panel, add='+')
+        self.refresh()
+        self.root.after(120, self.tick)
+
+    def cancel_layout(self):
+        if self.layout_job is not None:
+            self.root.after_cancel(self.layout_job)
+            self.layout_job = None
+
+    def schedule_layout(self):
+        # The supervisor starts us before Gazebo. Wait for live pose feedback, not
+        # merely an X11 window (Gazebo can subsequently restore its saved size).
+        self.cancel_layout()
+        if os.environ.get('CAR_WS'):
+            self.layout_job = self.root.after(3000, self.arrange)
+
+    def arrange(self, retries=5, proc=None):
+        self.layout_job = None
+        script = Path('/project/wsl_scripts/window_layout.py')
+        if not os.environ.get('CAR_WS') or not script.is_file():
+            return
+        if proc is None:
+            proc = subprocess.Popen(['python3', '-I', str(script)], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        if proc.poll() is None:
+            self.layout_job = self.root.after(150, self.arrange, retries, proc)
+        elif proc.returncode and retries:
+            self.layout_job = self.root.after(1300, self.arrange, retries-1)
+
+    def label(self, parent, key, text='', color=INK, size=14, bold=False, **kw):
+        obj = tk.Label(parent, text=text, font=font(size, bold), fg=color, bg=parent['bg'],
+                       padx=0, pady=0, bd=0, **kw)
+        self.labels[key] = obj
+        return obj
+
+    def button(self, parent, key, text, fn=None):
+        obj = tk.Button(parent, text=text, command=fn or (lambda: self.command(key)),
+                        font=font(14, True), relief='flat', overrelief='flat', bd=0,
+                        highlightthickness=0, padx=1, pady=3, takefocus=0, width=1,
+                        disabledforeground='#889daf', activeforeground=PAPER, activebackground=BLUE)
+        # Tk's Button class otherwise invokes the focused action before the stop binding.
+        obj.bind('<space>', self.stop_key)
+        self.buttons[key] = obj
+        return obj
+
+    def row(self, parent, items, pad=1):
+        for i, spec in enumerate(items):
+            parent.columnconfigure(i, weight=1, uniform='row')
+            self.button(parent, *spec).grid(row=0, column=i, sticky='nsew', padx=pad)
+
+    def segment(self, parent, name, options):
+        frame = tk.Frame(parent, bg=parent['bg'])
+        self.row(frame, [((name, v), text, lambda n=name, k=v: self.command(n, value=k))
+                         for v, text in options.items()])
+        return frame
+
+    def build(self):
+        root = self.root
+        self.top = top = tk.Frame(root, bg=NAVY, padx=9, pady=7)
+        top.pack(fill='x')
+        self.button(top, 'emergency', '紧急制动').pack(side='right', fill='y', ipadx=37, padx=(5, 0))
+        self.label(top, 'title', 'ATK  /  演练', '#62e0cf', 17, True).pack(side='left', padx=(0, 8))
+        for key in ['sim', 'board', 'map']:
+            self.label(top, key, size=13).pack(side='left', expand=True)
+        self.selectors = controls = tk.Frame(root, bg=PAPER, padx=7, pady=5)
+        controls.pack(fill='x')
+        self.segment(controls, 'scene', SCENES).pack(fill='x', pady=1)
+        self.segment(controls, 'source', SOURCES).pack(fill='x', pady=1)
+        row = tk.Frame(controls, bg=PAPER)
+        row.pack(fill='x', pady=1)
+        self.segment(row, 'speed', {v: f'{v:g}×' for v in (.5, 1, 1.5, 2)}).pack(
+            side='left', fill='x', expand=True, padx=(0, 5))
+        self.segment(row, 'view', VIEWS).pack(side='left', fill='x', expand=True)
+
+        self.footer = foot = tk.Frame(root, bg=PAPER, padx=7, pady=6)
+        foot.pack(side='bottom', fill='x')
+        fire = tk.Frame(foot, bg=PAPER)
+        fire.pack(side='bottom', fill='x', pady=(4, 0))
+        self.row(fire, [('ignite', '立即起火'), ('clear_fire', '解除火警'),
+                        ('mute', '静音', lambda: self.command('mute', value=not self.s['muted'])),
+                        ('settings', '火源设置 ▴', self.toggle_settings)])
+        self.settings = tk.Frame(foot, bg='#fff2e7', padx=4, pady=3)
+        self.build_settings()
+        nav = tk.Frame(foot, bg=PAPER)
+        nav.pack(side='bottom', fill='x')
+        self.row(nav, [('start', '确认出发', self.primary), ('pause', '暂停', self.pause),
+                       ('stop', '停止'), ('home', '复位'), ('unlock', '解锁')])
+        patrol = tk.Frame(foot, bg=SOFT)
+        patrol.pack(fill='x', pady=(0, 3))
+        self.button(patrol, 'patrol', '纯巡检').pack(side='left', ipadx=31)
+        self.button(patrol, 'clear_trace', '清除轨迹').pack(side='right', ipadx=31)
+        self.label(patrol, 'progress', size=13, bold=True, width=1).pack(fill='both', expand=True)
+        self.info = bar = tk.Frame(foot, bg=PAPER)
+        bar.pack(fill='x', pady=(0, 5))
+        self.label(bar, 'state', size=16, bold=True).pack(side='left', padx=(3, 10))
+        self.label(bar, 'notice', anchor='w', width=1).pack(fill='x', expand=True)
+        self.label(bar, 'hint', color=SLATE, size=13, anchor='w', width=1).pack(fill='x', expand=True)
+
+        self.stage = stage = tk.Frame(root, bg=FIELD)
+        stage.pack(fill='both', expand=True)
+        self.left = left = tk.Frame(stage, bg=FIELD)
+        self.right = right = tk.Frame(stage, bg=FIELD)
+        for side, anchor in [(left, 'left'), (right, 'right')]:
+            side.pack(side=anchor, fill='y', padx=6, pady=7)
+            side.configure(width=88)
+            side.pack_propagate(False)
+        self.map = MapView(stage, Atlas(config_dir()), self.pick, self.cancel)
+        self.map.pack(fill='both', expand=True)
+        stage.bind('<Configure>', lambda e: self.adapt_stage(e.height))
+        self.label(left, 'north', '↑  +Y  北', TEAL, 14, True).pack(fill='x')
+        self.metrics = []
+        for key, text in [('remaining', '剩余 / 米'), ('elapsed', '用时 / 秒'), ('replans', '重规划 / 次')]:
+            card = tk.Frame(left, bg='#f4f8fb', pady=5)
+            card.pack(fill='x', pady=(5, 0))
+            self.metrics.append(card)
+            self.label(card, key+'Label', text, SLATE, 12).pack(fill='x')
+            self.label(card, key, '—', INK, 18, True).pack(fill='x')
+        self.coords = tk.Frame(left, bg=FIELD)
+        self.label(self.coords, 'location', size=12, justify='left', color=INK).pack(fill='x')
+        self.legend = tk.Frame(left, bg=FIELD)
+        self.legend.pack(side='bottom', fill='x')
+        for key, text, color in [('solid', '实体', NAVY), ('mask', '安全边界', '#bacedE'),
+                                 ('free', '可选区域', PAPER), ('history', '已走轨迹', TRACE),
+                                 ('line', '剩余路线', BLUE), ('preview', '巡检预览', PREVIEW),
+                                 ('range', '观测范围', OBSERVE)]:
+            line = tk.Frame(self.legend, bg=FIELD)
+            line.pack(fill='x', pady=1)
+            tk.Frame(line, width=10, height=10, bg=color).pack(side='left', padx=(3, 5))
+            self.label(line, key, text, SLATE, 12).pack(side='left')
+        for key, text, fn in [('imu', '体感驾驶', None), ('exit', '选出口', lambda: self.pick(list(EXIT))),
+                              ('cancel', '取消选点', self.cancel), ('debug', '调试起点', self.debug),
+                              ('result', '演练记录', self.show_result)]:
+            self.button(right, key, text, fn).pack(fill='x', pady=(0, 4))
+        self.zoom_box = zoom = tk.Frame(right, bg=FIELD)
+        zoom.pack(side='bottom', fill='x')
+        self.button(zoom, 'fit', '全图', self.map.reset).pack(fill='x', pady=(0, 3))
+        pair = tk.Frame(zoom, bg=FIELD)
+        pair.pack(fill='x')
+        self.row(pair, [('minus', '−', lambda: self.map.magnify(.8)),
+                        ('plus', '+', lambda: self.map.magnify(1.25))])
+        self.help = self.label(right, 'help', '滚轮缩放\n中键平移\n双击全图', SLATE, 12, justify='center')
+        self.help.pack(side='bottom', pady=8)
+
+    def build_settings(self):
+        panel = self.settings
+        self.fields = {}
+        row = tk.Frame(panel, bg=panel['bg'])
+        row.pack(fill='x')
+        for name, title, default in [('count', '火源', '1'), ('radius', '半径 m', '1.2'),
+                                     ('minimum', '定时 s', '10'), ('maximum', '至', '30')]:
+            var = self.fields[name] = tk.StringVar(row, default)
+            self.label(row, 'field'+name, title, INK, 13).pack(side='left', expand=True)
+            entry = tk.Entry(row, textvariable=var, width=3 if name == 'count' else 5, justify='center',
+                             bg=PAPER, fg=INK, relief='flat', highlightthickness=1,
+                             highlightbackground='#debfa3', highlightcolor=ORANGE)
+            entry.bind('<space>', self.stop_key)
+            entry.pack(side='left', expand=True)
+        flags = tk.Frame(panel, bg=panel['bg'])
+        flags.pack(fill='x')
+        for name, title, default in [('auto', '自动疏散', True), ('spread', '火势蔓延', False), ('alarm', '警报声', True)]:
+            var = self.fields[name] = tk.BooleanVar(flags, default)
+            tk.Checkbutton(flags, variable=var, text=title, font=font(13), fg=INK, bg=panel['bg'],
+                           activebackground=panel['bg'], takefocus=0, highlightthickness=0,
+                           bd=0, pady=1).pack(side='left', expand=True)
+        tools = tk.Frame(panel, bg=panel['bg'])
+        tools.pack(fill='x')
+        self.row(tools, [('arm', '定时起火'), ('specify', '地图指定火点', self.specify)])
+        for var in self.fields.values():
+            var.trace_add('write', self.field_changed)
+
+    def resize(self, event):
+        if event.widget is not self.root:
+            return
+        compact = event.height < 690 or event.width < 490
+        if compact != self.compact:
+            self.compact = compact
+            for b in self.buttons.values():
+                b.configure(font=font(13 if compact else 14, True), pady=1 if compact else 3)
+            self.top.configure(pady=3 if compact else 7)
+            self.selectors.configure(pady=2 if compact else 5)
+            self.footer.configure(pady=3 if compact else 6)
+            for side in (self.left, self.right):
+                side.configure(width=72 if compact else 88)
+                side.pack_configure(padx=3 if compact else 6, pady=3 if compact else 7)
+            for card in self.metrics:
+                card.configure(pady=1 if compact else 5)
+            self.labels['title'].configure(text='ATK' if compact else 'ATK  /  演练')
+        self.adapt_stage()
+
+    def adapt_stage(self, height=None):
+        h = (height or self.stage.winfo_height()) - (6 if self.compact else 14)
+        right = sum(self.buttons[k].winfo_reqheight()+4 for k in ('imu', 'exit', 'cancel', 'debug', 'result'))
+        zoom = right + self.zoom_box.winfo_reqheight()
+        legend = (self.labels['north'].winfo_reqheight() + self.legend.winfo_reqheight() +
+                  sum(card.winfo_reqheight()+5 for card in self.metrics))
+        for obj, threshold, opts in [(self.coords, legend+245, dict(side='top', fill='x', pady=9)),
+                                     (self.legend, legend, dict(side='bottom', fill='x')),
+                                     (self.help, zoom+self.help.winfo_reqheight()+16, dict(side='bottom', pady=8)),
+                                     (self.zoom_box, zoom, dict(side='bottom', fill='x'))]:
+            if h < threshold and obj.winfo_manager():
+                obj.pack_forget()
+            elif h >= threshold and not obj.winfo_manager():
+                obj.pack(**opts)
+
+    def focus_panel(self, event):
+        if not isinstance(event.widget, tk.Entry):
+            self.root.focus_set()
+
+    def stop_key(self, event):
+        # X11 autorepeat can interleave a synthetic release with each keypress.
+        if self.space_release is not None:
+            self.root.after_cancel(self.space_release)
+            self.space_release = None
+        if not self.space_down:
+            self.space_down = True
+            self.command('stop')
+        return 'break'
+
+    def release_space(self, event):
+        if self.space_release is None:
+            self.space_release = self.root.after_idle(self._space_up)
+
+    def _space_up(self):
+        self.space_release = None
+        self.space_down = False
+
+    def restart_escape(self):
+        return self.s['state'] == 'stopped' and bool(self.s['fires']) and self.s['result'] is None
+
+    def shortcut(self, event, fn):
+        if isinstance(event.widget, tk.Entry) and event.keysym not in ('space', 'Escape'):
+            self.root.focus_set()
+        else:
+            fn()
+        return 'break'
+
+    def toggle_settings(self):
+        self.expanded = not self.expanded
+        if self.expanded:
+            # Place above the pinned action rows; the map is the only elastic area.
+            self.settings.pack(fill='x', pady=(0, 4), before=self.info)
+        else:
+            self.settings.pack_forget()
+        self.adapt_stage()
+        self.refresh()
+
+    def field_changed(self, *_):
+        self.confirm = None
+        if self.mode == 'points':
+            self.clear_mode()
+            self.message('参数已更改，请重新指定火点')
+        self.refresh()
+
+    def config(self):
+        return fire_config({k: v.get() for k, v in self.fields.items()})
+
+    def message(self, text, seconds=2.6):
+        self.feedback, self.until = text, time.monotonic()+seconds
+        self.refresh()
+
+    def clear_mode(self):
+        self.mode, self.drafts, self.confirm = None, [], None
+        self.map.cancel_click()
+
+    def debug(self):
+        if self.allowed('debug'):
+            self.clear_mode()
+            self.mode = 'debug'
+            self.until = 0
+            self.refresh()
+
+    def specify(self):
+        if not self.allowed('specify'):
+            return
+        try:
+            self.target_count = self.config()['count']
+        except ValueError as exc:
+            self.message(str(exc))
+            return
+        self.clear_mode()
+        self.mode = 'points'
+        self.until = 0
+        if self.expanded:
+            self.toggle_settings()
+        self.refresh()
+
+    def pick(self, point):
+        self.map.cancel_click()
+        if self.mode is None and not self.allowed('select'):
+            self.message(self.guidance())
+            return
+        if point is None:
+            self.message('请点白色通行区，避开实体与安全边界')
+            return
+        self.until = 0
+        if self.mode == 'debug':
+            self.drafts = [point]
+        elif self.mode == 'points':
+            if len(self.drafts) >= self.target_count:
+                self.message('火点已选齐，按 Enter 确认或右键取消')
+                return
+            radius = self.config()['radius']
+            pose = self.s['pose']
+            if abs(point[0]) >= 6.9 or not -10.25 < point[1] < 10.2:
+                self.message('火点须在仓库内部，不能放在出口通道或安全室')
+                return
+            if pose and math.dist(point, pose[:2]) < max(1.5, radius+.55):
+                self.message('火点距离车辆太近，请选择更远的白色区域')
+                return
+            if any(math.dist(p, point) <= 2*radius+.15 for p in self.drafts):
+                self.message('两处危险圈之间须留出超过 0.15 米的距离')
+                return
+            self.drafts.append(point)
+        else:
+            self.command('select', point=point)
+            return
+        self.refresh()
+
+    def cancel(self):
+        self.map.cancel_click()
+        if self.mode or self.confirm:
+            self.clear_mode()
+            self.message('已取消本次操作')
+        elif self.allowed('cancel'):
+            self.command('cancel')
+        elif self.expanded:
+            self.toggle_settings()
+
+    def primary(self):
+        if self.mode == 'debug' and self.drafts:
+            self.command('debug_start', point=self.drafts[0])
+        elif self.mode == 'points' and len(self.drafts) == self.target_count:
+            self.command('ignite', points=self.drafts.copy())
+        elif not self.mode:
+            self.command('start')
+
+    def pause(self):
+        self.command('resume' if self.s['state'] == 'paused' else 'pause')
+
+    @property
+    def burning(self):
+        return detected(self.s)
+
+    def ready_source(self, source):
+        s = self.s
+        return source == 'pc' or (s['board'] and s['map'] == 'match' and
+                                  (source == 'board' or (source == 'proxy' and s['proxy'])))
+
+    def allowed(self, action, value=None):
+        s = self.s
+        state = s['state']
+        if action in ('emergency', 'stop'):
+            return True
+        if not self.online or action in self.hold:
+            return False
+        if action == 'mute':
+            return True
+        timed = s['countdown'] is not None
+        if action == 'clear_fire':
+            return self.burning or timed or s['pending_fire']
+        if action == 'clear_trace':
+            return True
+        if action == 'dismiss':
+            return s['result'] is not None
+        if state == 'switching':
+            return False
+        if action == 'unlock':
+            return s['locked']
+        if s['locked'] or 'emergency' in self.hold:
+            return False
+        circuit = track(s['scene'])
+        busy = state in ('running', 'patrol', 'paused', 'planning', 'escaping')
+        if action == 'imu':
+            return (s['sim'] and s['board'] and s['imu_online'] and not self.burning and
+                    (s['source'] != 'proxy' or s['proxy']) and not s['calibrating'] and 'scene' not in self.hold)
+        if (s['driving'] or s['calibrating'] or 'imu' in self.hold) and action in (
+                'start', 'patrol', 'pause', 'resume', 'select', 'home', 'debug', 'debug_start', 'scene', 'source'):
+            return False
+        if action in ('start', 'patrol', 'pause', 'resume', 'home', 'scene', 'speed'):
+            if s['source'] == 'board' or not self.ready_source(s['source']):
                 return False
-            if (x0, y0) == (x1, y1):
-                return True
-            e2 = 2 * err
-            if e2 > -dy:
-                err -= dy
-                x0 += sx
-            if e2 < dx:
-                err += dx
-                y0 += sy
+        if action == 'scene':
+            if value == 'warehouse' and (self.burning or s['pending_fire'] or s['scene'] == 'fire'):
+                return state != 'planning'
+            return (not self.burning and not busy and not self.mode and not timed and not s['pending_fire'] and
+                    (value != s['scene'] or value == 'fire' or not s['sim']))
+        if action == 'source':
+            return (not busy and not self.burning and not self.mode and
+                    value != s['source'] and self.ready_source(value))
+        if not s['sim'] or 'scene' in self.hold:
+            return False
+        if action in ('speed', 'view'):
+            return s[action] != value or value == 'overview'
+        if action == 'start' and (state == 'fire' or self.restart_escape()):
+            return True  # Manual evacuation, never ordinary navigation.
+        if action == 'pause':
+            return state in ('running', 'patrol', 'escaping')
+        if action == 'resume':
+            return state == 'paused'
+        if action == 'retry':
+            return s['result'] is not None and not busy
+        if action in ('ignite', 'arm', 'specify'):
+            return (not circuit and not self.burning and not s['pending_fire'] and
+                    (state != 'planning' or s['patrol']) and 'ignite' not in self.hold and
+                    'arm' not in self.hold and (not timed or action != 'arm'))
+        if self.burning or busy or any(k in self.hold for k in ('ignite', 'start', 'patrol')):
+            return False
+        if action == 'patrol':
+            return not circuit and not self.mode and 'source' not in self.hold and (not timed or s['patrol'])
+        if action == 'home':
+            return not self.mode and not s['pending_fire']
+        if action == 'cancel':
+            return not circuit and not s['patrol'] and (s['goal'] is not None or self.expected is not None)
+        if not self.ready_source(s['source']) or 'source' in self.hold:
+            return False
+        if action == 'start' and circuit:
+            return True
+        if circuit or s['source'] == 'board':
+            return False
+        if action in ('debug', 'debug_start'):
+            return s['source'] == 'pc' and not s['pending_fire']
+        if action == 'start':
+            return (not s['patrol'] and s['goal'] is not None and len(s['path']) >= 2 and self.expected is None
+                    and state not in ('error', 'blocked', 'arrived', 'safe') and 'cancel' not in self.hold)
+        return action == 'select' and not s['patrol']
 
-    def simplify(self, path):
-        if not path:
-            return path
-        out = [path[0]]
-        i = 0
-        while i < len(path) - 1:
-            j = len(path) - 1
-            while j > i + 1 and not self.line_clear(path[i], path[j]):
-                j -= 1
-            out.append(path[j])
-            i = j
-        return out
-
-    def plan_and_go(self, teleport=True):
-        if not self.start or not self.goal:
-            self.status.config(text='请先设置起点和终点')
+    def command(self, action, **payload):
+        if not self.allowed(action, payload.get('value')):
             return
-        self.status.config(text='正在规划路径...')
-        self.root.update_idletasks()
-        raw = self.astar(self.start, self.goal)
-        if not raw:
-            self.status.config(text='没有找到可行路径')
-            return
-        self.path = self.simplify(raw)
-        self.draw_path()
-        world = [self.to_world(c, r) for c, r in self.path]
-        if len(world) < 2:
-            self.status.config(text='路径太短')
-            return
-        # Teleport the car to the selected start, face along the first segment.
-        sx, sy = world[0]
-        yaw = math.atan2(world[1][1] - sy, world[1][0] - sx)
-        req = ('name: "car", position { x: %.4f y: %.4f z: 0.155 }, '
-               'orientation { z: %.6f w: %.6f }'
-               % (sx, sy, math.sin(yaw / 2.0), math.cos(yaw / 2.0)))
-        cmd = [GZ, 'service', '-s', '/world/default/set_pose',
-               '--reqtype', 'gz.msgs.Pose', '--reptype', 'gz.msgs.Boolean',
-               '--timeout', '3000', '--req', req]
-        if teleport:
+        if action in ('ignite', 'arm') or (action == 'scene' and payload['value'] == 'fire'):
             try:
-                subprocess.run(cmd, capture_output=True, text=True, timeout=4)
-            except Exception as exc:
-                self.status.config(text='传送失败：%s' % exc)
+                payload['config'] = self.config()
+            except ValueError as exc:
+                if not self.expanded:
+                    self.toggle_settings()
+                self.message(str(exc))
                 return
-            import time
-            time.sleep(0.35)
-        self.node.publish_path(world)
-        self.status.config(text='路径已发送，共 %d 个点' % len(world))
-
-    def update_robot(self):
-        self.draw_robot()
-        self.root.after(150, self.update_robot)
-
-    def draw_robot(self):
-        if not self.node.pose or self.viewport is None:
-            return
-        x, y, yaw = self.node.pose
-        col, row = self.to_pixel(x, y)
-        self.canvas.delete('robot')
-        if 0 <= col < self.arr.shape[1] and 0 <= row < self.arr.shape[0]:
-            col, row = self.screen_point(col, row)
-            r = 7
-            self.canvas.create_oval(col - r, row - r, col + r, row + r,
-                                    fill='#1565c0', outline='#0d47a1', tags='robot')
-            ex = col + 14 * math.cos(-yaw)
-            ey = row + 14 * math.sin(-yaw if self.north_up else yaw)
-            self.canvas.create_line(col, row, ex, ey, fill='#0d47a1', width=3, tags='robot')
-
-    def on_board_nav(self, data):
-        self.root.after(0, self._board_nav, data)
-
-    def _board_nav(self, data):
-        parts = data.split()
-        if parts and parts[0] == 'cancel':
-            self.clear()
-            return
-        if parts and parts[0] == 'home':
-            self.teleport_car(0.0, 0.0, 0.0)
-            self.node.pub_mode.publish(String(data='stop'))
-            self.clear()
-            self.status.config(text='已回到原点')
-            return
-        if parts and parts[0] == 'goal' and len(parts) == 3:
-            try:
-                gx, gy = float(parts[1]) / 100.0, float(parts[2]) / 100.0
-            except ValueError:
+            if 'points' in payload and len(payload['points']) != payload['config']['count']:
+                self.message('指定火点数量不符，请重新选择')
                 return
-            g = self.nearest_walkable(*self.to_pixel(gx, gy))
-            if not g:
-                self.status.config(text='板端终点不可通行')
+        now = time.monotonic()
+        key = (action, payload.get('value'))
+        if action in ('unlock', 'home'):
+            if self.confirm != key or now >= self.until:
+                self.confirm = key
+                self.message('请在 3 秒内再次点击确认' + {'unlock': '解锁', 'home': '复位'}[action], 3)
                 return
-            pose = self.node.pose
-            if not pose:
-                self.status.config(text='等待小车位置')
-                return
-            s = self.nearest_walkable(*self.to_pixel(pose[0], pose[1]))
-            if not s:
-                self.status.config(text='小车当前位置不可用')
-                return
-            self.path = []
-            self.start = s
-            self.goal = g
-            self.status.config(text='板端终点已选，正在规划')
-            self.draw_markers()
-            self.plan_and_go(teleport=False)
-            return
-        if len(parts) != 5 or parts[0] != 'nav':
-            return
-        try:
-            vals = [float(v) / 100.0 for v in parts[1:]]
-        except ValueError:
-            return
-        s = self.nearest_walkable(*self.to_pixel(vals[0], vals[1]))
-        g = self.nearest_walkable(*self.to_pixel(vals[2], vals[3]))
-        if not s or not g:
-            self.status.config(text='板端选点不可通行')
-            return
-        self.path = []
-        self.start = s
-        self.goal = g
-        self.status.config(text='板端已选点，正在规划')
-        self.draw_markers()
-        self.plan_and_go()
+        self.confirm = None
+        self.send({'action': action, **payload})
+        if action not in ('view', 'speed', 'mute', 'dismiss', 'clear_trace'):
+            self.clear_mode()
+        if action == 'select':
+            self.expected = payload['point'], now+3
+        elif action in ('cancel', 'home', 'stop', 'emergency', 'source', 'scene', 'ignite',
+                        'debug_start', 'imu', 'patrol'):
+            self.expected = None
+        if action in ('stop', 'emergency'):
+            for k in ('start', 'patrol', 'imu', 'scene', 'arm', 'ignite', 'pause', 'resume'):
+                self.hold.pop(k, None)
+        if action not in ('select', 'stop'):
+            self.hold[action] = now+(.95 if action in ('scene', 'ignite', 'start', 'patrol', 'emergency') else .45)
+        self.until = 0
+        self.refresh()
 
-    def teleport_car(self, x, y, yaw):
-        req = ('name: "car", position { x: %.4f y: %.4f z: 0.155 }, '
-               'orientation { z: %.6f w: %.6f }'
-               % (x, y, math.sin(yaw / 2.0), math.cos(yaw / 2.0)))
-        cmd = [GZ, 'service', '-s', '/world/default/set_pose',
-               '--reqtype', 'gz.msgs.Pose', '--reptype', 'gz.msgs.Boolean',
-               '--timeout', '3000', '--req', req]
-        try:
-            subprocess.run(cmd, capture_output=True, text=True, timeout=4)
-        except Exception:
-            pass
+    def receive(self, status):
+        old, self.s = self.s, {**EMPTY, **status}
+        s = self.s
+        was_ready = self.online and old['sim'] and old['state'] != 'switching'
+        ready = s['sim'] and s['state'] != 'switching'
+        self.last_status = time.monotonic()
+        self.online = True
+        changed = s['scene'] != old['scene']
+        if not ready:
+            self.cancel_layout()
+        elif not was_ready or (changed and (track(s['scene']) or track(old['scene']))):
+            self.schedule_layout()
+        if changed or (not old['patrol'] and s['patrol']):
+            self.hold.pop('scene', None)
+        if (changed or old['source'] != s['source'] or old['locked'] != s['locked']
+                or s['state'] == 'switching' or (detected(s) and not detected(old))
+                or (s['pending_fire'] and not old['pending_fire'])):
+            self.clear_mode()
+            self.until = 0
+            self.expected = None
+        if self.mode and not self.allowed('debug' if self.mode == 'debug' else 'specify'):
+            self.clear_mode()
+        # A proxy target is snapped to a 150 × 160 LCD cell, then rounded to cm.
+        if self.expected and s['goal'] and math.dist(self.expected[0], s['goal']) <= .15:
+            self.expected = None
+        if s['result'] != old['result']:
+            self.close_result()
+            if s['result'] is not None:
+                self.last_result = s['result']
+                self.show_result()
+        self.refresh()
 
-    def on_close(self):
-        rclpy.shutdown()
-        self.root.destroy()
+    def tick(self):
+        now = time.monotonic()
+        was_online = self.online
+        self.online = self.last_status > 0 and now-self.last_status < 2
+        expired = [k for k, expiry in self.hold.items() if now >= expiry]
+        for k in expired:
+            del self.hold[k]
+        if was_online and not self.online:
+            self.cancel_layout()
+            self.clear_mode()
+            self.expected = None
+        if self.expected and now >= self.expected[1]:
+            self.expected = None
+            self.message('未收到目标预览，请核对后重新选点')
+        if self.until and now >= self.until:
+            self.until = 0
+            self.confirm = None
+            self.refresh()
+        elif expired or self.online != was_online:
+            self.refresh()
+        elif self.burning:
+            self.map.overlay()
+        self.root.after(120, self.tick)
+
+    def guidance(self):
+        s = self.s
+        if not self.online:
+            return '等待演练中心连接，停止与紧停仍可用'
+        if s['locked']:
+            return '紧停已锁定，请确认安全后解锁'
+        if self.burning:
+            if self.restart_escape():
+                return '已停车，点重新疏散从当前位置重算' if s['source'] != 'board' else '已停车，解除火警后重新巡检'
+            if s['state'] == 'fire':
+                return '按启动疏散避险，或解除火警' if s['source'] != 'board' else '请用实板启动疏散，或解除火警'
+            return '体感已禁用 · 空格停止 · 解除后可继续巡检'
+        if s['state'] == 'switching' or not s['sim']:
+            return '等待仿真就绪'
+        if self.mode == 'points':
+            return f'火点 {len(self.drafts)}/{self.target_count} · 左键选白区 · Enter 起火 · 右键取消'
+        if self.mode == 'debug':
+            return '左键选调试起点 · Enter 确认瞬移，右键取消'
+        if s['calibrating']:
+            return '握稳传感器，校准后自动接管 · 空格停止'
+        if s['driving']:
+            return '倾斜操控 · 回正停车 · 空格退出体感'
+        if s['pending_fire']:
+            return '待观测 · 紫圈内无遮挡才能发现 · 空格停止'
+        if not self.ready_source(s['source']):
+            return '实板或地图未就绪，可切换至 PC 调试'
+        if s['state'] in ('running', 'patrol', 'paused', 'planning'):
+            takeover = '可体感接管' if self.allowed('imu') else '滚轮缩放'
+            return f'粉：已走 · 蓝：剩余 · {takeover} · 空格停止'
+        if s['patrol'] and s['source'] != 'board':
+            return '点继续巡检从中断处恢复，或切换场景'
+        if track(s['scene']):
+            return 'Enter 自动行驶 · 空格停止'
+        if s['source'] == 'board':
+            return '请在实板上选点与出发 · 空格停止'
+        return '左键点白区 · 右键取消 · Enter 出发 · 空格停止'
+
+    def paint(self, key, enabled=True, tone='normal', text=None):
+        # Leave hover/press state alone when only telemetry changed.
+        style = enabled, tone, text
+        if self.button_styles.get(key) == style:
+            return
+        self.button_styles[key] = style
+        b = self.buttons[key]
+        bg, fg = {'normal': (SOFT, INK), 'selected': (INK, PAPER), 'blue': (BLUE, PAPER),
+                  'red': (RED, PAPER), 'green': (TEAL, PAPER), 'orange': (ORANGE, PAPER),
+                  'stop': ('#ffe4e3', '#a81f30'), 'warm': ('#ffdfc8', '#933309'),
+                  'map': ('#f6fafc', INK)}[tone]
+        if not enabled and tone != 'selected':
+            bg, fg = '#eaf0f4', '#869bac'
+        b.configure(state='normal' if enabled else 'disabled', bg=bg, fg=fg, disabledforeground=fg,
+                    activebackground=INK if enabled else bg, cursor='hand2' if enabled else '')
+        if text is not None:
+            b.configure(text=text)
+
+    def refresh(self):
+        s = self.s
+        ready = self.online
+        for key, ok, text in [('sim', s['sim'], '仿真在线' if s['sim'] else '仿真离线'),
+                              ('board', s['board'], s['port'] or '实板在线' if s['board'] else '实板离线'),
+                              ('map', s['map'] == 'match', {'match': '地图一致', 'mismatch': '地图不符',
+                                                         'unknown': '地图待核'}[s['map']])]:
+            self.labels[key].configure(text='● '+text if ready else {'sim': '仿真 —', 'board': '实板 —', 'map': '地图 —'}[key],
+                                       fg=('#74e1bc' if ok else '#ffbc89') if ready else '#adbfcd')
+        for key in self.buttons:
+            if isinstance(key, tuple):
+                name, value = key
+                current = ready and value == s[name]
+                danger = key == ('scene', 'fire')
+                tone = ('red' if danger and self.burning else 'selected') if current else ('warm' if danger else 'normal')
+                self.paint(key, self.allowed(name, value), tone)
+        for key in ('remaining', 'elapsed', 'replans'):
+            val = s[key]
+            self.labels[key].configure(text='—' if val is None or not ready else
+                                       (f'{val:.1f}' if key != 'replans' else str(val)))
+        lines = []
+        for title, value in [('车位 / m', s['pose']), ('目标 / m', s['goal'])]:
+            if value:
+                lines.append(f'{title}\nX {value[0]:.2f}\nY {value[1]:.2f}')
+        if s['fires']:
+            x, y, r = s['fires'][0]
+            lines.append(f'火点 1 / m\nX {x:.2f}\nY {y:.2f}\nR {r:.1f}')
+        self.labels['location'].configure(text='\n\n'.join(lines))
+        self.paint('emergency', True, 'red', '紧停锁定' if s['locked'] else '紧急停止')
+        self.paint('stop', True, 'stop')
+        self.paint('clear_trace', self.allowed('clear_trace'), 'map')
+        self.paint('patrol', self.allowed('patrol'), 'green',
+                   '巡检中' if s['state'] == 'patrol' else '继续巡检' if s['patrol'] else '纯巡检')
+        self.paint('home', self.allowed('home'), 'warm' if self.confirm == ('home', None) else 'normal',
+                   '确认复位' if self.confirm == ('home', None) else '复位')
+        self.paint('unlock', self.allowed('unlock'), 'orange', '确认解锁' if self.confirm == ('unlock', None) else '解锁')
+        paused = s['state'] == 'paused'
+        self.paint('pause', self.allowed('resume' if paused else 'pause'), 'green' if paused else 'normal',
+                   '继续' if paused else '暂停')
+        if self.mode == 'debug':
+            self.paint('start', bool(self.drafts), 'orange', '确认瞬移')
+        elif self.mode == 'points':
+            self.paint('start', len(self.drafts) == self.target_count, 'orange', '确认起火')
+        elif s['state'] == 'fire' or self.restart_escape():
+            self.paint('start', self.allowed('start'), 'orange', '重新疏散' if self.restart_escape() else '启动疏散')
+        else:
+            self.paint('start', self.allowed('start'), 'blue', '自动行驶' if track(s['scene']) else '确认出发')
+        self.paint('ignite', self.allowed('ignite') and not self.mode, 'orange')
+        self.paint('arm', self.allowed('arm'), 'warm')
+        self.paint('specify', self.allowed('specify'), 'warm')
+        self.paint('clear_fire', self.allowed('clear_fire'), 'green',
+                   '解除火警' if self.burning else '清除火源' if s['pending_fire'] else
+                   '取消定时' if s['countdown'] is not None else '解除火警')
+        self.paint('mute', self.allowed('mute'), 'warm' if s['muted'] else 'normal', '恢复声音' if s['muted'] else '静音')
+        self.paint('settings', True, 'warm', '收起设置 ▾' if self.expanded else '火源设置 ▴')
+        self.paint('imu', self.allowed('imu'), 'green' if s['driving'] else 'blue',
+                   '校准中' if s['calibrating'] else '重新归零' if s['driving'] else '体感驾驶' if s['imu_online'] else '体感离线')
+        self.paint('exit', self.allowed('select') and not self.mode, 'map')
+        self.paint('debug', self.allowed('debug') and not self.mode, 'map')
+        self.paint('cancel', bool(self.mode or self.confirm or self.allowed('cancel')), 'map')
+        self.paint('result', self.last_result is not None, 'map')
+        for key in ('plus', 'minus', 'fit'):
+            self.paint(key, True, 'map')
+        self.update_info()
+        self.map.update_state(s, self.drafts, self.mode)
+        if self.result_window:
+            self.retry_button.configure(state='normal' if self.allowed('retry') else 'disabled')
+
+    def update_info(self):
+        s = self.s
+        state = STATES[s['state']]
+        color = TEAL
+        if s['calibrating']:
+            state, color = '静止归零', ORANGE
+        elif s['driving']:
+            state, color = '体感驾驶', TEAL
+        if s['state'] in ('error', 'blocked', 'stopped'):
+            color = RED
+        if self.burning:
+            if s['state'] == 'safe':
+                state, color = STATES['safe'], TEAL
+            else:
+                state, color = (f"火警 {len(s['fires'])} 处" if s['fires'] else '火警'), RED
+        if s['locked']:
+            state, color = '紧停锁定', RED
+        if not self.online:
+            state, color = ('连接中断' if self.last_status else '连接中'), SLATE
+        progress = '火灾巡检：先巡检，按设置定时起火'
+        notice = s['notice'] or '请选择终点或开始巡检'
+        if track(s['scene']):
+            progress = '粉：已走轨迹 · 空格停止'
+            notice = s['notice'] or '跑道自动驾驶'
+        elif show_patrol(s):
+            index, total = s['patrol_index'], len(s['patrol_points'])
+            progress = f"已到{index}/{total} · 完成{s['laps']} 圈"
+            if s['observe_radius']:
+                progress += f" · 紫圈{s['observe_radius']:g}m"
+            if index < total and s['state'] == 'patrol':
+                name = s['patrol_labels'][index] if index < len(s['patrol_labels']) else ''
+                if not s['notice'] or s['notice'].startswith('巡检 '):
+                    notice = f'下一站 {index+1} · {name}'.strip(' ·')
+            elif not s['notice']:
+                notice = '可继续巡检或切换场景' if s['patrol'] else '可开始纯巡检或切回仓库'
+        elif self.burning:
+            progress = '红：已发现火点 · 蓝：疏散路线'
+        elif s['observe_radius'] and (s['countdown'] is not None or s['pending_fire']):
+            progress = f"紫圈：观测半径 {s['observe_radius']:g} m"
+        if s['driving'] and not self.burning:
+            pitch, roll = s['tilt']
+            linear, turn = s['velocity']
+            notice = f'前后 {pitch:+.1f}°  左右 {roll:+.1f}°  {linear:+.2f} m/s  {turn:+.2f} rad/s'
+        if self.expected:
+            notice = '正在等待目标预览…'
+        if self.burning:
+            notice = STATES[s['state']]+' · '+(s['notice'] or '请确认现场安全')
+        elif s['pending_fire']:
+            notice = '待观测 · '+notice
+        elif s['countdown'] is not None:
+            notice = f"定时起火 {max(0, math.ceil(s['countdown']))} s · "+notice
+        self.labels['progress'].configure(text=progress if self.online else '等待连接')
+        if not self.online:
+            notice = '状态已过期，地图为最后一帧' if self.last_status else '等待演练中心状态'
+        if self.until:
+            notice = self.feedback
+        self.labels['state'].configure(text=state, fg=color)
+        self.labels['notice'].configure(text=notice.replace('\n', ' '), fg=ORANGE if self.until else INK)
+        self.labels['hint'].configure(text=self.guidance(), fg=RED if self.burning else SLATE)
+
+    def show_result(self):
+        if self.result_window:
+            self.result_window.lift()
+            return
+        data = self.last_result
+        if not data:
+            return
+        win = self.result_window = tk.Toplevel(self.root)
+        win.title('演练统计 · ATK')
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.configure(bg=PAPER)
+        win.protocol('WM_DELETE_WINDOW', self.dismiss)
+        win.bind('<Escape>', lambda e: self.dismiss())
+        win.bind('<space>', self.stop_key)
+        win.bind('<KeyRelease-space>', self.release_space)
+        win.bind('<FocusOut>', self.release_space, add='+')
+        color = TEAL if data['success'] else RED
+        tk.Label(win, text='演练成功' if data['success'] else '演练未完成', font=font(21, True),
+                 fg=PAPER, bg=color, pady=10).pack(fill='x')
+        tk.Label(win, text=data['reason'], wraplength=330, font=font(15, True),
+                 fg=INK, bg=PAPER, pady=8).pack(fill='x')
+        grid = tk.Frame(win, bg=PAPER)
+        grid.pack(fill='x', padx=12)
+        collisions = data['collisions']
+        items = [('用时', f"{data['time']:.1f} 秒"), ('行程', f"{data['length']:.2f} 米"),
+                 ('重规划', f"{data['replans']} 次"), ('碰撞', '未统计' if collisions is None else f'{collisions} 次'),
+                 ('火源', f"{len(data['fires'])} 处"), ('进入危险区', '是' if data['danger'] else '否')]
+        for i, (label, value) in enumerate(items):
+            grid.columnconfigure(i % 2, weight=1, uniform='stat')
+            tk.Label(grid, text=f'{label}  {value}', font=font(14), bg=SOFT, fg=INK,
+                     pady=7).grid(row=i//2, column=i%2, padx=2, pady=2, sticky='ew')
+        for i, (x, y, r) in enumerate(data['fires'], 1):
+            tk.Label(win, text=f'火点 {i}    ({x:.2f}, {y:.2f}) m    半径 {r:g} m',
+                     font=font(13), bg=PAPER, fg=ORANGE).pack()
+        actions = tk.Frame(win, bg=PAPER)
+        actions.pack(fill='x', padx=12, pady=10)
+        for text, fn, bg in [('关闭', self.dismiss, SLATE), ('再演一次', self.retry, BLUE)]:
+            b = tk.Button(actions, text=text, command=fn, fg=PAPER, bg=bg, relief='flat',
+                          font=font(14, True), takefocus=0, pady=4)
+            b.bind('<space>', self.stop_key)
+            b.pack(side='left', expand=True, fill='x', padx=2)
+            self.retry_button = b
+        self.retry_button.configure(state='normal' if self.allowed('retry') else 'disabled')
+        win.update_idletasks()
+        x = max(0, self.root.winfo_rootx()+(self.root.winfo_width()-360)//2)
+        y = self.root.winfo_rooty()+max(60, (self.root.winfo_height()-win.winfo_reqheight())//2)
+        win.geometry(f'360x{win.winfo_reqheight()}+{x}+{max(0, y)}')
+
+    def close_result(self):
+        if self.result_window:
+            self.result_window.destroy()
+            self.result_window = None
+
+    def dismiss(self):
+        self.close_result()
+        self.command('dismiss')
+
+    def retry(self):
+        if self.allowed('retry'):
+            self.close_result()
+            self.command('retry')
 
 
 def main():
+    import rclpy
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+
     rclpy.init()
-    root = tk.Tk()
-    win = PlannerWindow(root)
+    node = rclpy.create_node('warehouse_ui', enable_rosout=False, start_parameter_services=False)
     try:
+        root = tk.Tk()
+        pub = node.create_publisher(String, '/drill/command', 10)
+        ui = Console(root, lambda payload: pub.publish(String(data=json.dumps(payload, allow_nan=False))))
+
+        def status(msg):
+            try:
+                data = json.loads(msg.data)
+            except ValueError:
+                return
+            if (isinstance(data, dict) and data.get('scene') in SCENES and
+                    data.get('state') in STATES and data.get('source') in SOURCES):
+                ui.receive(data)
+
+        node.create_subscription(String, '/drill/status', status,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+
+        def poll():
+            if not rclpy.ok():
+                root.destroy()
+                return
+            rclpy.spin_once(node, timeout_sec=0.)
+            root.after(25, poll)
+
+        root.after(0, poll)
         root.mainloop()
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            win.node.destroy_node()
-        except Exception:
-            pass
+        node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

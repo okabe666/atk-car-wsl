@@ -5,7 +5,6 @@ import sys
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -15,8 +14,7 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(TOOLS.parent / 'scripts'))
 sys.path.extend(p for p in os.environ.get('PYTHONPATH', '').split(':') if p.startswith('/opt/ros/'))
 import gen_collision_map as gen
-from fire_sim import FireSim
-from warehouse_ui import PlannerWindow
+from route_grid import RouteGrid
 
 
 def cell(x, y):
@@ -29,6 +27,7 @@ class WarehouseMap(unittest.TestCase):
         cls.world = ET.parse(gen.WORLD).find('world')
         cls.parts = list(gen.collisions(cls.world))
         cls.grid = gen.generate(cls.world)
+        cls.router = RouteGrid(gen.PACKAGE / "config/warehouse_map.pgm")
 
     def test_grid(self):
         self.assertEqual(self.grid.shape, (624, 587))
@@ -69,7 +68,7 @@ class WarehouseMap(unittest.TestCase):
         self.assertEqual(old[cell(-5.8, -1.06)[::-1]], gen.WALL)
         self.assertEqual(self.grid[cell(-5.8, -1.06)[::-1]], gen.FREE)
         # Long shelf accessible in the longitudinal direction after inflation.
-        blocked = FireSim._inflate(SimpleNamespace(h=gen.H,w=gen.W), self.grid != gen.FREE, 9)
+        blocked = ~self.router.walkable
         self.assertFalse(any(blocked[cell(-5.8, y)[::-1]] for y in np.arange(-8,7,.025)))
         self.assertTrue(blocked[cell(4.73, -1.15)[::-1]])  # narrow gap, not a wall
 
@@ -93,31 +92,22 @@ class WarehouseMap(unittest.TestCase):
         self.assertEqual(total, 571)
 
     def test_routes(self):
-        goal = cell(0, 14.5)
-        for radius, planner in [(9, PlannerWindow), (6, FireSim)]:
-            obj = SimpleNamespace(h=gen.H, w=gen.W)
-            walk = ~FireSim._inflate(obj, self.grid != gen.FREE, radius)
-            obj.walk = obj.walkable = walk
-            obj.line_clear = lambda a, b: PlannerWindow.line_clear(obj, a, b)
-            # A four-connected path verifies the doorway without A* diagonal corner shortcuts.
+        target = (0, 14.5)
+        for fires in ([], [(2.5, 1.0, .9)]):
+            walk = self.router.mask(fires)
             reachable = Image.fromarray(walk.astype(np.uint8)).copy()
-            ImageDraw.floodfill(reachable, goal, 2)
-            self.assertTrue(walk[goal[::-1]])
-            for start in [cell(0, 0), cell(0, -2.6)]:
-                with self.subTest(radius=radius, start=start):
-                    self.assertEqual(reachable.getpixel(start), 2)
-                    raw = planner.astar(obj, start, goal)
-                    self.assertTrue(raw)
-                    self.assertEqual((raw[0], raw[-1]), (start, goal))
-                    self.assertTrue(any(y == cell(0, 10.45)[1] and abs(x-286) < 22 for x,y in raw))
-                    route = planner.simplify(obj, raw)
-                    print(f'{radius} cells: {start} -> {goal}: {len(raw)} cells, {len(route)} waypoints')
+            ImageDraw.floodfill(reachable, cell(*target), 2)
+            self.assertTrue(walk[cell(*target)[::-1]])
+            for start in [(0, 0), (0, -2.6)]:
+                with self.subTest(fires=fires, start=start):
+                    self.assertEqual(reachable.getpixel(cell(*start)), 2)
+                    route = self.router.plan(start, target, fires)
+                    self.assertTrue(route)
+                    self.assertEqual((route[0],route[-1]), (start,target))
+                    self.assertTrue(self.router.path_clear(route, fires))
                     for a, b in zip(route, route[1:]):
-                        self.assertTrue(obj.line_clear(a, b))
-                        pts = np.rint(np.linspace(a, b, 1 + 20*max(abs(a[0]-b[0]), abs(a[1]-b[1])))).astype(int)
-                        self.assertTrue(np.all(self.grid[pts[:, 1], pts[:, 0]] == gen.FREE))
-                        if not np.all(walk[pts[:, 1], pts[:, 0]]):
-                            print(f'  warning: simplified segment grazes inflation margin: {a} -> {b}')
+                        for x,y in np.linspace(a,b,501):
+                            self.assertTrue(walk[cell(x,y)[::-1]])
 
 
 if __name__ == '__main__':

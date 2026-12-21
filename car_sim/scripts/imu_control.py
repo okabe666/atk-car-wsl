@@ -25,7 +25,7 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
 from geometry_msgs.msg import Twist, Vector3Stamped
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, String
 
 G = 9.81
 
@@ -34,8 +34,8 @@ class ImuControl(Node):
     def __init__(self):
         super().__init__('imu_control')
 
-        self.declare_parameter('deadzone_deg', 5.0)
-        self.declare_parameter('full_scale_deg', 25.0)
+        self.declare_parameter('deadzone_deg', 9.0)
+        self.declare_parameter('full_scale_deg', 40.0)
         self.declare_parameter('max_linear_speed', 0.5)
         self.declare_parameter('max_angular_speed', 1.2)
         self.declare_parameter('alpha', 0.98)
@@ -81,6 +81,9 @@ class ImuControl(Node):
         # 陀螺仪零偏校准（中位数 + 异常值剔除，防止启动瞬间收到坏数据）
         self.calib_done = False
         self.calib_time = 0.0
+        self.zero_token = None
+        self.neutral = None
+        self.gravity_samples = []
         self.calib_x = []
         self.calib_y = []
         self.gx_bias = 0.0
@@ -95,12 +98,25 @@ class ImuControl(Node):
         # 运行期速度倍率（板端界面 / car_speed.sh 都通过这个话题下发）
         self.rt_scale = None
         self.create_subscription(Float32, '/speed_scale', self.on_speed_scale, 10)
+        self.zero_result = self.create_publisher(String, '/imu/zero_result', 5)
+        self.create_subscription(String, '/imu/zero', self.zero, 5)
         self.timer = self.create_timer(1.0 / self.rate, self.tick)
 
         self.get_logger().info(
             'imu_control 就绪：死区 %.1f° 满量程 %.1f° 防抖 %.2fs v_max %.2f w_max %.2f'
             % (self.deadzone, self.full_scale, self.persist_s,
                self.max_linear, self.max_angular))
+
+    def zero(self, msg):
+        self.pub_cmd.publish(Twist())
+        self.zero_token = msg.data or None
+        self.last_imu_time = self.get_clock().now()
+        self.calib_done = False
+        self.calib_time = self.active_time = 0.0
+        self.neutral = None
+        self.pitch = self.roll = self.pitch_lp = self.roll_lp = 0.0
+        for samples in (self.calib_x, self.calib_y, self.gravity_samples, self.gx_hist, self.gy_hist):
+            samples.clear()
 
     # ---------- 姿态解算 ----------
     def on_imu(self, msg):
@@ -119,20 +135,31 @@ class ImuControl(Node):
         gx = msg.angular_velocity.x
         gy = msg.angular_velocity.y
 
-        # ---- 陀螺仪零偏校准（开机头几秒，假设板子静止） ----
+        norm = math.hypot(ax, ay, az)
         if not self.calib_done:
-            # 只接受合理范围内的样本（正常静止时 |gyro| < 0.5 rad/s）
-            if abs(gx) < 5.0 and abs(gy) < 5.0:
-                self.calib_x.append(gx)
-                self.calib_y.append(gy)
+            # A restart or a press on the board can briefly tilt the sensor.
+            # Require one uninterrupted quiet window, not one second since boot.
+            gravity = (ax, ay, az)
+            if (not 7.5 < norm < 12.0 or math.hypot(gx, gy, msg.angular_velocity.z) > .16 or
+                    (self.gravity_samples and math.dist(gravity, self.gravity_samples[0]) > .6)):
+                self.calib_time = 0.0
+                self.calib_x.clear()
+                self.calib_y.clear()
+                self.gravity_samples.clear()
+                return
+            self.calib_x.append(gx)
+            self.calib_y.append(gy)
+            self.gravity_samples.append(gravity)
             self.calib_time += dt
             if self.calib_time >= self.calib_s and len(self.calib_x) >= 20:
                 self.gx_bias = statistics.median(self.calib_x)
                 self.gy_bias = statistics.median(self.calib_y)
                 self.calib_done = True
-                self.get_logger().info(
-                    '陀螺仪零偏校准完成：gx=%.5f gy=%.5f rad/s（样本 %d）'
-                    % (self.gx_bias, self.gy_bias, len(self.calib_x)))
+                if self.zero_token is not None:
+                    a = tuple(map(statistics.median, zip(*self.gravity_samples)))
+                    self.neutral = tuple(v/math.hypot(*a) for v in a)
+                    self.zero_result.publish(String(data='ready '+self.zero_token))
+                self.get_logger().info('IMU 静止校准完成：%d 帧' % len(self.calib_x))
             return
 
         gx -= self.gx_bias
@@ -144,12 +171,24 @@ class ImuControl(Node):
         gx = statistics.median(self.gx_hist)
         gy = statistics.median(self.gy_hist)
 
-        # 加速度角度
-        norm = math.sqrt(ax * ax + ay * ay + az * az)
-        if norm < 1e-6:
-            return
-        pitch_acc = math.degrees(math.asin(max(-1.0, min(1.0, ax / norm))))
-        roll_acc = math.degrees(math.asin(max(-1.0, min(1.0, -ay / norm))))
+        if self.neutral is not None:
+            nx, ny, nz = self.neutral
+            # Signed inclination relative to the pose at engagement, including
+            # upside-down modules. Cross product maps gyro signs to this frame.
+            dot = ax*nx + ay*ny + az*nz
+            if norm < 3 or norm > 22 or dot < .5 * norm:
+                self.zero_result.publish(String(data='unsafe '+self.zero_token))
+                self.zero(String(data=''))
+                self.zero_token = None
+                return
+            pitch_acc = math.degrees(math.atan2(ax*nz - az*nx, dot))
+            roll_acc = math.degrees(math.atan2(az*ny - ay*nz, dot))
+            gx, gy = -gx, -gy
+        else:
+            if norm < 1e-6:
+                return
+            pitch_acc = math.degrees(math.asin(max(-1.0, min(1.0, ax / norm))))
+            roll_acc = math.degrees(math.asin(max(-1.0, min(1.0, -ay / norm))))
 
         # 互补滤波
         self.pitch = self.alpha * (self.pitch + math.degrees(gy) * dt) \
@@ -178,8 +217,9 @@ class ImuControl(Node):
             return 0.0
         if a >= self.full_scale:
             return math.copysign(1.0, angle_deg)
-        return math.copysign((a - self.deadzone) / (self.full_scale - self.deadzone),
-                             angle_deg)
+        # Gentler around neutral without reducing the full-scale command.
+        f = (a - self.deadzone) / (self.full_scale - self.deadzone)
+        return math.copysign(f * (0.65 + 0.35*f), angle_deg)
 
     def tick(self):
         now = self.get_clock().now()
@@ -187,6 +227,10 @@ class ImuControl(Node):
                  (now - self.last_imu_time).nanoseconds * 1e-9 < self.timeout)
 
         cmd = Twist()
+        if not alive and self.zero_token:
+            self.zero_result.publish(String(data='lost '+self.zero_token))
+            self.zero(String(data=''))
+            self.zero_token = None
         if alive and self.calib_done:
             # 角度低通：抑制振动/噪声尖峰
             a = self.lpf_alpha
