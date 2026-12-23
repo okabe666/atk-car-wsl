@@ -14,7 +14,7 @@ import zlib
 if os.environ.get('ROS_DOMAIN_ID') != '112' or 'CAR_WS' in os.environ:
     raise SystemExit('Set ROS_DOMAIN_ID=112 and unset CAR_WS before running offline tests.')
 
-ui = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/warehouse_ui.py'))
+ui = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/warehouse_ui.py'))
 
 
 class HiddenPanel(tk.Frame):

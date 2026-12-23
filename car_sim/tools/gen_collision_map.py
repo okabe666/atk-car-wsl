@@ -255,7 +255,7 @@ def main():
     if args.check_live:
         verify_live(world)
     grid = generate(world)
-    old = np.asarray(Image.open(PACKAGE / 'candidate/warehouse_before.pgm'))
+    old = np.asarray(Image.open(PACKAGE / 'tests/fixtures/maps/warehouse_before.pgm'))
     dest = args.out
     dest.mkdir(parents=True, exist_ok=False)
     Image.fromarray(grid).save(dest / 'warehouse_collision.pgm')

@@ -10,7 +10,7 @@ import serial
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("BOARD_BRIDGE_PORT", "15555"))
 SERIAL_PORT = os.environ["BOARD_SERIAL_PORT"]
-LOG = os.path.join(os.path.dirname(__file__), "..", "board_link_host.log")
+LOG = os.path.join(os.path.dirname(__file__), "..", "..", "logs", "board_link_host.log")
 
 
 def log_line(direction, data):
@@ -25,6 +25,7 @@ def log_line(direction, data):
 
 
 def main():
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
     sock = None
     deadline = time.monotonic() + 40
     while sock is None:

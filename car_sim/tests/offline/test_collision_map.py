@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-TOOLS = Path(__file__).resolve().parent
+TOOLS = Path(__file__).resolve().parents[2] / 'tools'
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(TOOLS.parent / 'scripts'))
 sys.path.extend(p for p in os.environ.get('PYTHONPATH', '').split(':') if p.startswith('/opt/ros/'))
@@ -40,7 +40,7 @@ class WarehouseMap(unittest.TestCase):
         for x, y in [(0, -10.45), (-7, 0), (7, 0), (-0.45, 10), (1.02, 11), (0, 15.2)]:
             self.assertEqual(self.grid[cell(x, y)[::-1]], gen.WALL, (x, y))
         self.assertEqual(self.grid[cell(0, 10.45)[::-1]], gen.FREE)
-        for pgm in ('candidate/warehouse_collision.pgm', 'config/warehouse_map.pgm'):
+        for pgm in ('tests/fixtures/maps/warehouse_collision.pgm', 'config/warehouse_map.pgm'):
             np.testing.assert_array_equal(np.asarray(Image.open(gen.PACKAGE / pgm)), self.grid)
 
     def test_model_transforms(self):
@@ -64,7 +64,7 @@ class WarehouseMap(unittest.TestCase):
             # Former solid collision panels must have open spaces at car height.
             x, y = gen.pose(model)[:2, 3]
             self.assertEqual(self.grid[cell(x, y)[::-1]], gen.FREE, name)
-        old = np.asarray(Image.open(gen.PACKAGE / 'candidate/warehouse_before_supports.pgm'))
+        old = np.asarray(Image.open(gen.PACKAGE / 'tests/fixtures/maps/warehouse_before_supports.pgm'))
         self.assertEqual(old[cell(-5.8, -1.06)[::-1]], gen.WALL)
         self.assertEqual(self.grid[cell(-5.8, -1.06)[::-1]], gen.FREE)
         # Long shelf accessible in the longitudinal direction after inflation.

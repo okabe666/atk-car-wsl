@@ -10,7 +10,7 @@ os.environ['ROS_DOMAIN_ID'] = '114'
 os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
 os.environ.pop('CAR_WS', None)
 os.environ.pop('ATK_FIRE_CONFIG', None)
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 sys.path.extend(p for p in os.environ.get('PYTHONPATH','').split(':') if p.startswith('/opt/ros/'))
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
@@ -23,7 +23,7 @@ from fire_sim import Controller
 
 
 def exercise(scene):
-    cfg = Path(__file__).resolve().parents[1] / 'config/imu_control.yaml'
+    cfg = Path(__file__).resolve().parents[2] / 'config/imu_control.yaml'
     rclpy.init(args=['--ros-args','--params-file',str(cfg),'-p',f'scene:={scene}',
                       '-p','real_board:=true','-p','use_serial:=true','-p','out_topic:=/cmd_vel_imu'])
     ctl, filt, mux = Controller(), ImuControl(), CmdMux()

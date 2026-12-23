@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import unittest
 
-PKG=Path(__file__).resolve().parents[1]
+PKG=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(PKG/'scripts'))
 from route_grid import RouteGrid
 from patrol import Patrol

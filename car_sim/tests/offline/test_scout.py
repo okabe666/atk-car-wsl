@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 sys.dont_write_bytecode = True
-PACKAGE = Path(__file__).resolve().parents[1]
+PACKAGE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE / 'scripts'))
 from drill_rules import EXIT
 from patrol import Patrol

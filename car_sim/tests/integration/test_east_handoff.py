@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from check_drill import Probe, rclpy
 
 
@@ -76,7 +76,7 @@ def main(run=replay, spawn=(3.80547, -9.20, 1.5707963)):
         os.environ['HOME']=temp
         os.environ.pop('DISPLAY',None)
         os.environ.pop('ATK_FIRE_CONFIG',None)
-        world = Path(__file__).resolve().parents[1]/'worlds/warehouse.sdf'
+        world = Path(__file__).resolve().parents[2]/'worlds/warehouse.sdf'
         args=['ros2','launch','car_sim','sim.launch.py','use_serial:=false','external_console:=true',
               'scene:=warehouse',f'spawn_x:={spawn[0]}',f'spawn_y:={spawn[1]}',f'spawn_yaw:={spawn[2]}',
               f'gz_args:=-s -r -v 1 {world}']

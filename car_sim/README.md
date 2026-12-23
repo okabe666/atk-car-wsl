@@ -1,94 +1,32 @@
-# car_sim · Gazebo 仿真小车 + 六轴 IMU 姿态控制
+# car_sim｜仿真与控制源码导航
 
-ROS 2 Jazzy + Gazebo Harmonic（gz-sim 8）下的差速小车仿真，
-支持「六轴 IMU 倾斜 → 死区 → 互补滤波 → 速度指令」的完整控制链路。
+[项目场景与演示](../README.md) · [安装与启动](../docs/running.md) · [测试说明](tests/README.md)
 
-## 一、目录结构
+`car_sim` 是 ROS 2 包。`CMakeLists.txt` 将 `scripts/` 的节点和共用模块装到同一位置，将 `launch/`、`worlds/`、`urdf/`、`config/` 安装为运行资源。只读测试和地图样本不安装到运行目录。
 
-```
-car_sim/
-├── worlds/arena.sdf        12m×12m 封闭场地：围墙 + 4 个障碍物
-├── urdf/car.urdf           差速小车（两轮 + 万向轮 + DiffDrive 插件）
-├── launch/sim.launch.py    一键启动（Gazebo + 桥接 + IMU 链路）
-├── config/imu_control.yaml 死区/量程/速度/滤波系数
-└── scripts/
-    ├── imu_sim.py          虚拟 IMU（/tilt_cmd → /imu）
-    ├── imu_control.py      IMU 姿态 → /cmd_vel（死区 + 互补滤波）
-    └── keyboard_tilt.py    键盘模拟倾斜（无硬件时测试）
-```
+## 从动作追到源码
 
-## 二、启动
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source ~/car_ws/install/setup.bash
-ros2 launch car_sim sim.launch.py          # 图形界面
-```
-
-无界面（省资源）：
-
-```bash
-ros2 launch car_sim sim.launch.py gz_args:="-s -r -v 2 $HOME/car_ws/install/car_sim/share/car_sim/worlds/arena.sdf"
-```
-
-## 三、控制方式
-
-### 1) 键盘模拟倾斜（现在就能玩）
-
-另开一个终端：
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source ~/car_ws/install/setup.bash
-ros2 run car_sim keyboard_tilt.py
-```
-
-| 按键 | 效果 |
+| 动作 | 入口和数据流 |
 |---|---|
-| `w` / `s` | 前倾（前进）/ 后仰（后退） |
-| `a` / `d` | 左倾（左转）/ 右倾（右转） |
-| 空格 | 回正停车 |
-| `q` | 退出 |
+| 选场景 | [控制台](scripts/warehouse_ui.py) 的 `launch_scene` → [会话管理](../wsl_scripts/supervisor.py) 的 `Session.command` → [sim.launch.py](launch/sim.launch.py) 创建世界和车模 |
+| 在地图选终点 | `Controller.select` → [drill_rules.board_target](scripts/drill_rules.py) → [RouteGrid.plan](scripts/route_grid.py) → `handoff` 用最新位姿复核 → `drive` 下发路线 |
+| 沿路线行驶 | [auto_lap.py](scripts/auto_lap.py) 的 `warehouse_tick` 逐段跟踪；环形和竞速由 `tick` 中的前视跟踪控制。到站后由 [fire_sim.py](scripts/fire_sim.py) 的 `finished` 判断下一任务 |
+| 倾斜传感器 | [imu_serial.py](scripts/imu_serial.py) 读取真实六轴帧 → [imu_control.py](scripts/imu_control.py) 归零、滤波和映射 → [cmd_mux.py](scripts/cmd_mux.py) 按控制权输出 `/cmd_vel` |
+| 巡检发现火点 | [patrol.py](scripts/patrol.py) 提供巡检站和视线判断；[observation.py](scripts/observation.py) 区分现场火源与已确认火源。三维标记由 [fire_marker.py](scripts/fire_marker.py) 创建和移除 |
+| 报警后选择下一站 | [scout.py](scripts/scout.py) 的 `_cover`、`_tour`、`_rank`、`choose` 计算覆盖和选路；[response.py](scripts/response.py) 处理策略、退路、速度和指标。控制器负责最终发车或停车 |
+| 切换视角 | [view_control.py](scripts/view_control.py) 根据车位设置俯视、第一人称或跟车视角 |
 
-### 2) 直接注入倾斜角
+## 文件按用途存放
 
-```bash
-ros2 topic pub --once /tilt_cmd geometry_msgs/msg/Vector3Stamped \
-  "{vector: {x: 0.0, y: -20.0, z: 0.0}}"   # 前倾 20° → 前进
-```
+- `scripts/`：运行节点、算法模块和模拟输入。`imu_sim.py`、`keyboard_tilt.py` 用于模拟输入；不要把这些结果写作真实传感器测试。
+- `config/`：正式仓库地图及坐标参数、姿态参数、巡检站和赛道参考点。
+- `worlds/`：`warehouse.sdf` 同时用于仓库与火灾巡检；`arena.sdf` 与 `racetrack.sdf` 对应两条跑道。`urdf/car.urdf` 定义车身、差速驱动和接触传感器。
+- `tools/`：地图和场景生成器，以及能向运行实例发送操作的 `check_drill.py`。不要把它们当成日常启动脚本。
+- `tests/offline/`：离线回归；`tests/integration/`：隔离 ROS / Gazebo 测试；`tests/fixtures/maps/`：生成器对照输入和预期输出，不是运行地图。
 
-### 3) 真实开发板（正点原子 I.MX6U ALPHA V2.2）
+## 改动时需要同时检查的地方
 
-板子上的六轴（ICM20602）经 SPI 读取后，通过串口/UART 发到 Ubuntu，
-只需要新写一个 `imu_serial.py`：解析串口数据 → 发布 `sensor_msgs/Imu` 到 `/imu`。
-**后面的死区、滤波、控制节点完全复用，不用改。**
-
-## 四、控制参数（`config/imu_control.yaml`）
-
-| 参数 | 默认 | 含义 |
-|---|---|---|
-| `deadzone_deg` | 5.0 | 死区：倾角小于它不动 |
-| `full_scale_deg` | 25.0 | 满量程：到这个角度输出最大速度 |
-| `max_linear_speed` | 0.5 | 最大线速度 m/s |
-| `max_angular_speed` | 1.2 | 最大角速度 rad/s |
-| `alpha` | 0.98 | 互补滤波系数（越大越信陀螺仪） |
-| `invert_pitch` / `invert_roll` | false | 方向反了就翻这个 |
-
-改完不需要重编译，重启 launch 即可。
-
-## 五、话题
-
-| 话题 | 类型 | 方向 |
-|---|---|---|
-| `/tilt_cmd` | Vector3Stamped | 输入（x=roll°，y=pitch°） |
-| `/imu` | sensor_msgs/Imu | 内部 |
-| `/imu/angles` | Vector3Stamped | 调试（解算出的 roll/pitch） |
-| `/cmd_vel` | geometry_msgs/Twist | 控制输出 |
-| `/odom` | nav_msgs/Odometry | 里程计 |
-
-## 六、常见问题
-
-- **画面全黑**：虚拟机在省电休眠。点一下虚拟机窗口即可；已关闭自动锁屏与空屏。
-- **Gazebo 很卡**：这台虚拟机没开 3D 加速，走的是软件渲染（llvmpipe），
-  场地越简单越流畅。可以在 VMware 设置里打开「加速 3D 图形」。
-- **车不动**：确认 `/tilt_cmd` 有数据、倾角超过死区（5°）。
+1. 新增运行模块要同步 `CMakeLists.txt`；修改场景名或出生点要同时检查 `supervisor.py` 和 `launch/sim.launch.py`。
+2. 更换地图必须重新核对实体碰撞、可通行格、板端位图和地图 ID。PGM 第 0 行在南侧，显示层翻转一次，不改变寻路坐标。
+3. 改变状态名或板端命令时，同时核对控制台白名单、控制器、串口协议和固件的解析分支。停止和紧停不能被普通确认流程阻塞。
+4. 生成器会写文件。只在副本中运行 `gen_race.py`、`gen_world.py` 或 `shelf_supports.py`。`tools/legacy/gen_warehouse_exit.py` 是历史对照工具，仅接受其 `scratch` 内的副本，不用于生成正式仓库地图。

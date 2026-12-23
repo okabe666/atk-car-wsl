@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[1]
+# Historical generator: never point at the live warehouse by default.
+ROOT = Path(__file__).resolve().parent / 'scratch'
 WORLD = ROOT / 'worlds' / 'warehouse.sdf'
 MAP = ROOT / 'config' / 'warehouse_map.pgm'
 
@@ -136,5 +137,7 @@ def build_map():
 
 
 if __name__ == '__main__':
+    if not WORLD.is_file() or not MAP.is_file():
+        raise SystemExit('Legacy only: supply copies under scratch/worlds and scratch/config first')
     build_world()
     build_map()

@@ -14,7 +14,7 @@ from unittest.mock import patch
 if os.environ.get('ROS_DOMAIN_ID') != '112' or 'CAR_WS' in os.environ:
     raise SystemExit('Set ROS_DOMAIN_ID=112 and unset CAR_WS before running offline tests.')
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 car = runpy.run_path(str(ROOT / 'wsl_scripts/car.py'))
 supervisor = runpy.run_path(str(ROOT / 'wsl_scripts/supervisor.py'))
 settings = runpy.run_path(str(ROOT / 'car_sim/scripts/drill_rules.py'))['settings']

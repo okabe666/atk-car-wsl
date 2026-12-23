@@ -6,7 +6,7 @@ import random
 import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'scripts'))
 from drill_rules import settings, point, EXIT, board_target, choose_fires, compact_path
 from route_grid import RouteGrid

@@ -15,7 +15,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 
-path = Path(__file__).resolve().parents[1] / 'scripts' / 'fire_marker.py'
+path = Path(__file__).resolve().parents[2] / 'scripts' / 'fire_marker.py'
 spec = importlib.util.spec_from_file_location('fire_marker', path)
 fm = importlib.util.module_from_spec(spec)
 sys.dont_write_bytecode = True

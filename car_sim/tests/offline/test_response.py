@@ -12,7 +12,7 @@ import zlib
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts'))
 sys.path.extend(p for p in os.environ['PYTHONPATH'].split(':') if p.startswith('/opt/ros/'))
 from drill_rules import settings, EXIT
